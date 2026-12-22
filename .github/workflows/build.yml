@@ -23,7 +23,7 @@ jobs:
           echo 'CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI_LCD=y' >> sdkconfig.defaults
           echo 'CONFIG_LCD_ST7789_240X320=y' >> sdkconfig.defaults
           idf.py build
-          idf.py merge-bin -o build/my_xiaozhi_merged.bin
+          idf.py merge-bin -o my_xiaozhi_merged.bin
 
       - name: Upload merged binary
         uses: actions/upload-artifact@v4

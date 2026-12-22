@@ -1,7 +1,7 @@
 name: Build My Xiaozhi Firmware
 
 on:
-  workflow_dispatch: # 支持你在网页上手动点按钮触发编译
+  workflow_dispatch:
 
 jobs:
   build:
@@ -16,17 +16,23 @@ jobs:
           submodules: recursive
 
       - name: Set target and build bread-compact-wifi-lcd
+        shell: bash
         run: |
-          idf.py set-target esp32s3
-          # 预设开发板为 bread-compact-wifi-lcd
+          source /opt/esp/idf/export.sh
+          rm -f sdkconfig
           echo 'CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI_LCD=y' >> sdkconfig.defaults
           echo 'CONFIG_LCD_ST7789_240X320=y' >> sdkconfig.defaults
           echo 'CONFIG_FATFS_LFN_HEAP=y' >> sdkconfig.defaults
           echo 'CONFIG_FATFS_API_ENCODING_UTF_8=y' >> sdkconfig.defaults
+          idf.py set-target esp32s3
           idf.py build
-          idf.py merge-bin -o build/my_xiaozhi_merged.bin
+          idf.py merge-bin -o my_xiaozhi_merged.bin
 
       - name: Upload merged binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: my-xiaozhi-firmware
+          path: build/my_xiaozhi_merged.bin
         uses: actions/upload-artifact@v4
         with:
           name: my-xiaozhi-firmware

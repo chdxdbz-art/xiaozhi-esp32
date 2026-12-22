@@ -9,6 +9,7 @@
 #include "mqtt_protocol.h"
 #include "settings.h"
 #include "sd_novel_manager.h"
+#include "music_player.h"
 #include "system_info.h"
 #include "text_glyph_payload.h"
 #include "websocket_protocol.h"
@@ -1002,6 +1003,8 @@ void Application::HandleWakeWordDetectedEvent() {
         return;
     }
 
+    MusicPlayer::GetInstance().Stop();
+    
     auto state = GetDeviceState();
     auto wake_word = audio_service_.GetLastWakeWord();
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
@@ -1380,6 +1383,7 @@ void Application::CancelTts() {
 void Application::AbortSpeaking(AbortReason reason) {
     CancelTts();
     SdNovelManager::GetInstance().SetAutoRead(false);
+    MusicPlayer::GetInstance().Stop();
     ESP_LOGI(TAG, "Abort speaking");
     aborted_ = true;
     if (protocol_) {

@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 
 static const char* TAG = "SdNovel";
 static const char* MOUNT_POINT = "/sdcard";

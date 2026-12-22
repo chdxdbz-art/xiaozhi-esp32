@@ -181,12 +181,23 @@ static esp_err_t upload_post_handler(httpd_req_t* req) {
 
 static esp_err_t music_api_post_handler(httpd_req_t* req) {
     char buf[256] = {0};
-    int len = std::min(req->content_len, static_cast<int>(sizeof(buf) - 1));
-    if (len > 0) {
-        int recv_len = httpd_req_recv(req, buf, len);
-        if (recv_len > 0) buf[recv_len] = '\0';
+    size_t len = std::min<size_t>(req->content_len, sizeof(buf) - 1);
+    size_t total = 0;
+    while (total < len) {
+        int recv_len = httpd_req_recv(req, buf + total, len - total);
+        if (recv_len <= 0) {
+            if (recv_len == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            httpd_resp_send_500(req);
+            return ESP_FAIL;
+        }
+        total += static_cast<size_t>(recv_len);
     }
-    MusicPlayer::GetInstance().SetApiUrl(buf);
+    buf[total] = '\0';
+    std::string url(buf);
+    while (!url.empty() && (url.back() == '\r' || url.back() == '\n' || url.back() == ' ')) {
+        url.pop_back();
+    }
+    MusicPlayer::GetInstance().SetApiUrl(url);
     httpd_resp_sendstr(req, "OK");
     return ESP_OK;
 }

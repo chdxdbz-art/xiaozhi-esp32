@@ -16,6 +16,7 @@
 #include "mcp_server.h"
 #include "settings.h"
 #include "sd_novel_manager.h"
+#include "music_player.h"
 #include "web_search_format.h"
 
 #define TAG "MCP"
@@ -381,6 +382,46 @@ void McpServer::AddCommonTools() {
                 SdNovelManager::GetInstance().SetAutoRead(false);
                 return "已停止自动朗读，当前阅读进度已自动保存。";
             });
+
+    // === 自定义免会员在线音乐 + SD 卡本地放歌工具 ===
+    AddTool("self.music.play_song",
+         "在线免会员搜索并播放歌曲。当用户想听歌、点歌时优先调用此工具。\n"
+         "Args:\n"
+         "  `song_name`: 歌曲名称。\n"
+         "  `artist`: 歌手名称（可选，不知道就传空字符串）。",
+         PropertyList({
+             Property("song_name", kPropertyTypeString),
+             Property("artist", kPropertyTypeString, "")
+         }),
+         [](const PropertyList& properties) -> ReturnValue {
+             auto song = properties["song_name"].value<std::string>();
+             auto artist = properties["artist"].value<std::string>();
+             return MusicPlayer::GetInstance().PlayOnline(song, artist);
+         });
+
+    AddTool("self.music.list_local",
+         "列出 SD 卡里所有本地 MP3 歌曲。",
+         PropertyList(),
+         [](const PropertyList& properties) -> ReturnValue {
+             return MusicPlayer::GetInstance().ListLocalSongs();
+         });
+
+    AddTool("self.music.play_local",
+         "播放 SD 卡里的本地 MP3 歌曲。\n"
+         "Args:\n"
+         "  `filename`: 完整文件名（带 .mp3 后缀，不确定先调用 self.music.list_local 查询）。",
+         PropertyList({Property("filename", kPropertyTypeString)}),
+         [](const PropertyList& properties) -> ReturnValue {
+             return MusicPlayer::GetInstance().PlayLocal(properties["filename"].value<std::string>());
+         });
+
+    AddTool("self.music.stop",
+         "停止当前正在播放的在线或本地音乐。",
+         PropertyList(),
+         [](const PropertyList& properties) -> ReturnValue {
+             MusicPlayer::GetInstance().Stop();
+             return "已停止播放音乐。";
+         });
     
     // Restore the original tools list to the end of the tools list
     std::lock_guard lock(tools_mutex_);

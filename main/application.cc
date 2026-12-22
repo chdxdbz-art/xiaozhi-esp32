@@ -8,6 +8,7 @@
 #include "mcp_server.h"
 #include "mqtt_protocol.h"
 #include "settings.h"
+#include "sd_novel_manager.h"
 #include "system_info.h"
 #include "text_glyph_payload.h"
 #include "websocket_protocol.h"
@@ -317,6 +318,8 @@ void Application::Run() {
 
 void Application::HandleNetworkConnectedEvent() {
     ESP_LOGI(TAG, "Network connected");
+    SdNovelManager::GetInstance().InitSdCard();
+    SdNovelManager::GetInstance().StartWebServer();
     auto state = GetDeviceState();
 
     if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
@@ -727,6 +730,9 @@ void Application::InitializeProtocol() {
                         tts_accepting_ = false;
                     }
                     if (GetDeviceState() == kDeviceStateSpeaking) {
+                        if (SdNovelManager::GetInstance().IsAutoReading() && !aborted_) {
+                            SdNovelManager::GetInstance().SetPendingNextPage(true);
+                        }
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {
@@ -1245,6 +1251,13 @@ void Application::StartListeningAudio() {
         return;
     }
 
+    if (SdNovelManager::GetInstance().ConsumePendingNextPage()) {
+    audio_service_.EnableVoiceProcessing(false);
+    audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+    protocol_->SendWakeWordDetected("请调用 self.novel.next_page 继续朗读下一页");
+    return;
+    }
+    
     // Send the start listening command
     protocol_->SendStartListening(listening_mode_);
     audio_service_.EnableVoiceProcessing(true);
@@ -1366,6 +1379,7 @@ void Application::CancelTts() {
 
 void Application::AbortSpeaking(AbortReason reason) {
     CancelTts();
+    SdNovelManager::GetInstance().SetAutoRead(false);
     ESP_LOGI(TAG, "Abort speaking");
     aborted_ = true;
     if (protocol_) {

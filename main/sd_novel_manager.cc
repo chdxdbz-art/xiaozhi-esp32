@@ -1,4 +1,5 @@
 #include "sd_novel_manager.h"
+#include "music_player.h"
 #include <esp_log.h>
 #include <esp_vfs_fat.h>
 #include <sdmmc_cmd.h>
@@ -25,34 +26,46 @@ static const char* UPLOAD_HTML = R"rawliteral(
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>小智 SD 卡小说传输</title>
+<title>小智 SD 卡与音乐管理</title>
 <style>
-  body{font-family:sans-serif;max-width:480px;margin:30px auto;padding:0 16px;background:#f5f6fa;color:#333}
-  .card{background:#fff;padding:20px;border-radius:12px;box-shadow:0 2px 8px rgba(0,0,0,.08)}
-  h2{margin-top:0}
-  input[type=file]{width:100%;margin:12px 0}
-  button{width:100%;padding:12px;background:#1677ff;color:#fff;border:none;border-radius:8px;font-size:16px;cursor:pointer}
-  #msg{margin-top:12px;font-size:14px;color:#555}
+  body{font-family:sans-serif;max-width:480px;margin:24px auto;padding:0 16px;background:#f5f6fa;color:#333}
+  .card{background:#fff;padding:20px;border-radius:12px;box-shadow:0 2px 8px rgba(0,0,0,.08);margin-bottom:16px}
+  h2{margin-top:0;font-size:18px}
+  input[type=file],input[type=text]{width:100%;box-sizing:border-box;margin:10px 0;padding:8px;border:1px solid #ddd;border-radius:6px}
+  button{width:100%;padding:11px;background:#1677ff;color:#fff;border:none;border-radius:8px;font-size:15px;cursor:pointer}
+  .msg{margin-top:10px;font-size:14px;color:#555}
 </style>
 </head>
 <body>
 <div class="card">
-  <h2>📚 小智小说 Wi-Fi 传书</h2>
-  <p>请选择 UTF-8 编码的 <b>.txt</b> 小说文件上传到 SD 卡：</p>
-  <input type="file" id="f" accept=".txt">
+  <h2>📚 SD 卡传书 / 传歌</h2>
+  <p>支持上传 UTF-8 <b>.txt</b> 小说或 <b>.mp3</b> 歌曲：</p>
+  <input type="file" id="f" accept=".txt,.mp3">
   <button onclick="up()">开始上传</button>
-  <div id="msg"></div>
+  <div id="msg" class="msg"></div>
+</div>
+<div class="card">
+  <h2>🎵 自定义在线音乐源</h2>
+  <p>填写接口模板（用 <code>%s</code> 代表歌名，留空恢复默认）：</p>
+  <input type="text" id="api" placeholder="https://api.vkeys.cn/v2/music/netease?word=%s&choose=1&quality=4">
+  <button onclick="saveApi()">保存音乐源</button>
+  <div id="apiMsg" class="msg"></div>
 </div>
 <script>
 async function up(){
   const f = document.getElementById('f').files[0];
-  if(!f){ alert('请先选择一个 txt 文件'); return; }
+  if(!f){ alert('请先选择文件'); return; }
   const msg = document.getElementById('msg');
-  msg.innerText = '正在上传 ' + f.name + '，请勿关闭页面...';
+  msg.innerText = '正在上传 ' + f.name + '...';
   try {
     const res = await fetch('/upload?name=' + encodeURIComponent(f.name), { method: 'POST', body: f });
     msg.innerText = res.ok ? '✅ 上传成功：' + f.name : '❌ 上传失败（请确认已插好 FAT32 格式 SD 卡）';
   } catch(e) { msg.innerText = '❌ 网络错误：' + e; }
+}
+async function saveApi(){
+  const url = document.getElementById('api').value.trim();
+  const res = await fetch('/music_api', { method: 'POST', body: url });
+  document.getElementById('apiMsg').innerText = res.ok ? '✅ 已保存音乐源（立即生效）' : '❌ 保存失败';
 }
 </script>
 </body>
@@ -166,6 +179,18 @@ static esp_err_t upload_post_handler(httpd_req_t* req) {
     return ESP_OK;
 }
 
+static esp_err_t music_api_post_handler(httpd_req_t* req) {
+    char buf[256] = {0};
+    int len = std::min(req->content_len, static_cast<int>(sizeof(buf) - 1));
+    if (len > 0) {
+        int recv_len = httpd_req_recv(req, buf, len);
+        if (recv_len > 0) buf[recv_len] = '\0';
+    }
+    MusicPlayer::GetInstance().SetApiUrl(buf);
+    httpd_resp_sendstr(req, "OK");
+    return ESP_OK;
+}
+
 bool SdNovelManager::StartWebServer() {
     if (server_ != nullptr) return true;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
@@ -180,6 +205,8 @@ bool SdNovelManager::StartWebServer() {
     httpd_uri_t upload_uri = { .uri = "/upload", .method = HTTP_POST, .handler = upload_post_handler, .user_ctx = nullptr };
     httpd_register_uri_handler(server_, &index_uri);
     httpd_register_uri_handler(server_, &upload_uri);
+    httpd_uri_t music_api_uri = { .uri = "/music_api", .method = HTTP_POST, .handler = music_api_post_handler, .user_ctx = nullptr };
+    httpd_register_uri_handler(server_, &music_api_uri);
     ESP_LOGI(TAG, "Novel Wi-Fi web uploader started on port 80");
     return true;
 }

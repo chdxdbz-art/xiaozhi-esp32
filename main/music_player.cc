@@ -1,0 +1,375 @@
+#include "music_player.h"
+#include "application.h"
+#include "board.h"
+#include "display.h"
+#include "sd_novel_manager.h"
+#include "settings.h"
+
+#include "esp_mp3_dec.h"
+#include <cJSON.h>
+#include <dirent.h>
+#include <esp_log.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+static const char* TAG = "MusicPlayer";
+static const char* DEFAULT_MUSIC_API = "https://api.vkeys.cn/v2/music/netease?word=%s&choose=1&quality=4";
+
+static std::string UrlEncode(const std::string& value) {
+    static const char hex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(value.size() * 3);
+    for (unsigned char c : value) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(hex[c >> 4]);
+            out.push_back(hex[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
+std::string MusicPlayer::GetApiUrl() {
+    Settings settings("music", false);
+    std::string url = settings.GetString("api_url");
+    return url.empty() ? std::string(DEFAULT_MUSIC_API) : url;
+}
+
+void MusicPlayer::SetApiUrl(const std::string& url) {
+    Settings settings("music", true);
+    if (url.empty()) {
+        settings.EraseKey("api_url");
+    } else {
+        settings.SetString("api_url", url);
+    }
+}
+
+void MusicPlayer::Stop() {
+    stop_requested_.store(true);
+    for (int i = 0; i < 40 && playing_.load(); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+std::string MusicPlayer::ListLocalSongs() {
+    if (!SdNovelManager::GetInstance().InitSdCard()) {
+        return "未检测到 SD 卡，请先插好 SD 卡。";
+    }
+    DIR* dir = opendir("/sdcard");
+    if (!dir) return "无法打开 SD 卡目录。";
+
+    std::string list;
+    struct dirent* entry;
+    while ((entry = readdir(dir)) != nullptr) {
+        std::string name = entry->d_name;
+        if (name.size() > 4) {
+            std::string ext = name.substr(name.size() - 4);
+            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+            if (ext == ".mp3") {
+                if (!list.empty()) list += "、";
+                list += name;
+            }
+        }
+    }
+    closedir(dir);
+    return list.empty() ? "SD 卡里还没有 MP3 歌曲，可通过局域网网页上传。" : ("SD 卡里的歌曲有：" + list);
+}
+
+std::string MusicPlayer::PlayLocal(const std::string& filename) {
+    if (!SdNovelManager::GetInstance().InitSdCard()) {
+        return "未检测到 SD 卡，无法播放本地歌曲。";
+    }
+    std::string path = "/sdcard/" + filename;
+    FILE* test_fp = fopen(path.c_str(), "rb");
+    if (!test_fp) {
+        return "在 SD 卡里找不到文件：" + filename;
+    }
+    fclose(test_fp);
+
+    Stop();
+    stop_requested_.store(false);
+    playing_.store(true);
+
+    auto* params = new PlayTaskParams{true, path, filename};
+    if (xTaskCreate(PlayTaskEntry, "music_play", 8192, params, 3, &task_handle_) != pdPASS) {
+        delete params;
+        playing_.store(false);
+        return "启动本地播放器失败（内存不足）。";
+    }
+    return "好的，马上播放本地歌曲：" + filename;
+}
+
+std::string MusicPlayer::PlayOnline(const std::string& song_name, const std::string& artist) {
+    auto network = Board::GetInstance().GetNetwork();
+    auto http = network ? network->CreateHttp(4) : nullptr;
+    if (!http) {
+        return "当前网络不可用，无法在线搜歌。";
+    }
+
+    std::string keyword = artist.empty() ? song_name : (song_name + " " + artist);
+    std::string api_tpl = GetApiUrl();
+    std::string req_url = api_tpl;
+    size_t pos = req_url.find("%s");
+    if (pos != std::string::npos) {
+        req_url.replace(pos, 2, UrlEncode(keyword));
+    } else {
+        req_url += UrlEncode(keyword);
+    }
+
+    ESP_LOGI(TAG, "Searching music: %s", req_url.c_str());
+    http->SetTimeout(10000);
+    http->SetHeader("User-Agent", "Mozilla/5.0");
+    if (auto opened = http->Open("GET", req_url); !opened) {
+        return "连接音乐接口失败，可在局域网网页更换音乐源地址。";
+    }
+    auto status = http->GetStatusCode();
+    if (!status || *status != 200) {
+        http->Close();
+        return "音乐接口返回异常，请稍后再试或更换音乐源。";
+    }
+
+    std::string body = http->ReadAll();
+    http->Close();
+
+    cJSON* root = cJSON_Parse(body.c_str());
+    if (!root) {
+        return "音乐接口返回格式无法解析。";
+    }
+
+    std::string mp3_url;
+    std::string title = song_name;
+
+    auto extract_str = [](cJSON* obj, const char* key) -> std::string {
+        if (!obj) return "";
+        cJSON* item = cJSON_GetObjectItem(obj, key);
+        return (cJSON_IsString(item) && item->valuestring) ? std::string(item->valuestring) : "";
+    };
+
+    cJSON* data = cJSON_GetObjectItem(root, "data");
+    if (cJSON_IsArray(data) && cJSON_GetArraySize(data) > 0) {
+        data = cJSON_GetArrayItem(data, 0);
+    }
+
+    // 兼容常见公益音乐接口字段：data.url / url / audio_url
+    mp3_url = extract_str(data, "url");
+    if (mp3_url.empty()) mp3_url = extract_str(data, "audio_url");
+    if (mp3_url.empty()) mp3_url = extract_str(root, "url");
+    if (mp3_url.empty()) mp3_url = extract_str(root, "audio_url");
+
+    std::string api_title = extract_str(data, "song");
+    if (api_title.empty()) api_title = extract_str(data, "name");
+    if (api_title.empty()) api_title = extract_str(data, "title");
+    std::string api_singer = extract_str(data, "singer");
+    if (api_singer.empty()) api_singer = extract_str(data, "artist");
+    if (!api_title.empty()) {
+        title = api_singer.empty() ? api_title : (api_title + " - " + api_singer);
+    }
+
+    cJSON_Delete(root);
+
+    if (mp3_url.empty()) {
+        return "未找到《" + song_name + "》的免费播放链接（可能是 VIP 版权受限，可传 MP3 到 SD 卡播放）。";
+    }
+
+    Stop();
+    stop_requested_.store(false);
+    playing_.store(true);
+
+    auto* params = new PlayTaskParams{false, mp3_url, title};
+    if (xTaskCreate(PlayTaskEntry, "music_play", 8192, params, 3, &task_handle_) != pdPASS) {
+        delete params;
+        playing_.store(false);
+        return "启动音乐播放任务失败。";
+    }
+    return "好的，即将为您播放：" + title;
+}
+
+void MusicPlayer::PlayTaskEntry(void* arg) {
+    auto* params = static_cast<PlayTaskParams*>(arg);
+    MusicPlayer::GetInstance().RunPlayback(*params);
+    delete params;
+    MusicPlayer::GetInstance().task_handle_ = nullptr;
+    MusicPlayer::GetInstance().playing_.store(false);
+    vTaskDelete(nullptr);
+}
+
+void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
+    // 等待小智把“即将为您播放...”说完，再开始出音乐，避免声音撞车
+    for (int i = 0; i < 60 && !stop_requested_.load(); ++i) {
+        auto state = Application::GetInstance().GetDeviceState();
+        if (state == kDeviceStateIdle || state == kDeviceStateListening) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    if (stop_requested_.load()) return;
+
+    // 在 2.4 寸彩屏上显示当前播放的歌名
+    std::string ui_msg = "♪ 正在播放：" + params.title;
+    Application::GetInstance().Schedule([ui_msg]() {
+        auto display = Board::GetInstance().GetDisplay();
+        if (display) display->SetChatMessage("assistant", ui_msg.c_str());
+    });
+
+    StreamAndDecode(params.is_local, params.target, params.title);
+
+    Application::GetInstance().Schedule([]() {
+        auto display = Board::GetInstance().GetDisplay();
+        if (display) display->SetChatMessage("assistant", "");
+    });
+}
+
+void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, const std::string& title) {
+    auto codec = Board::GetInstance().GetAudioCodec();
+    if (!codec) return;
+
+    void* dec_handle = nullptr;
+    if (esp_mp3_dec_open(nullptr, 0, &dec_handle) != ESP_AUDIO_ERR_OK || !dec_handle) {
+        ESP_LOGE(TAG, "Failed to open MP3 decoder");
+        return;
+    }
+
+    FILE* fp = nullptr;
+    std::unique_ptr<Http> http;
+
+    if (is_local) {
+        fp = fopen(target.c_str(), "rb");
+        if (!fp) {
+            esp_mp3_dec_close(dec_handle);
+            return;
+        }
+    } else {
+        auto network = Board::GetInstance().GetNetwork();
+        http = network ? network->CreateHttp(4) : nullptr;
+        if (!http) {
+            esp_mp3_dec_close(dec_handle);
+            return;
+        }
+        http->SetTimeout(15000);
+        http->SetHeader("User-Agent", "Mozilla/5.0");
+        auto opened = http->Open("GET", target);
+        auto status = opened ? http->GetStatusCode() : std::unexpected(opened.error());
+        if (!status || (*status != 200 && *status != 206)) {
+            ESP_LOGE(TAG, "Failed to open audio stream: %s", target.c_str());
+            http->Close();
+            esp_mp3_dec_close(dec_handle);
+            return;
+        }
+    }
+
+    codec->EnableOutput(true);
+    const int dst_rate = codec->output_sample_rate() > 0 ? codec->output_sample_rate() : 24000;
+    const int dst_ch = codec->output_channels() > 0 ? codec->output_channels() : 1;
+
+    // 全部使用堆内存，严格遵守 -Werror=frame-larger-than=1536
+    std::vector<uint8_t> in_buf(4096);
+    std::vector<uint8_t> out_buf(8192);
+    std::vector<int16_t> mono_pcm;
+    std::vector<int16_t> resampled_pcm;
+
+    size_t buf_len = 0;
+    bool eof = false;
+    esp_audio_dec_info_t dec_info = {};
+
+    while (!stop_requested_.load()) {
+        // 1. 补满输入缓冲区
+        if (!eof && buf_len < in_buf.size() / 2) {
+            size_t to_read = in_buf.size() - buf_len;
+            int got = 0;
+            if (is_local) {
+                got = static_cast<int>(fread(in_buf.data() + buf_len, 1, to_read, fp));
+                if (got <= 0) eof = true;
+            } else {
+                auto ret = http->Read(reinterpret_cast<char*>(in_buf.data() + buf_len), to_read);
+                if (!ret || *ret <= 0) {
+                    eof = true;
+                } else {
+                    got = *ret;
+                }
+            }
+            if (got > 0) buf_len += static_cast<size_t>(got);
+        }
+
+        if (buf_len == 0 && eof) break;
+
+        // 2. 解码一帧 MP3
+        esp_audio_dec_in_raw_t raw = {};
+        raw.buffer = in_buf.data();
+        raw.len = static_cast<uint32_t>(buf_len);
+
+        esp_audio_dec_out_frame_t out_frame = {};
+        out_frame.buffer = out_buf.data();
+        out_frame.len = static_cast<uint32_t>(out_buf.size());
+
+        esp_audio_err_t ret = esp_mp3_dec_decode(dec_handle, &raw, &out_frame, &dec_info);
+        if (ret == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH && out_frame.needed_size > out_buf.size()) {
+            out_buf.resize(out_frame.needed_size);
+            continue;
+        }
+
+        size_t consumed = raw.consumed;
+        if (consumed == 0) {
+            if (ret == ESP_AUDIO_ERR_DATA_LACK && !eof) {
+                continue;
+            }
+            consumed = 1; // 跳过损坏字节或标签头，防止死循环
+        }
+        if (consumed < buf_len) {
+            std::memmove(in_buf.data(), in_buf.data() + consumed, buf_len - consumed);
+            buf_len -= consumed;
+        } else {
+            buf_len = 0;
+        }
+
+        if (ret != ESP_AUDIO_ERR_OK || out_frame.decoded_size == 0) {
+            if (eof && buf_len == 0) break;
+            continue;
+        }
+
+        // 3. 声道整理 + 线性重采样到功放采样率
+        const int src_rate = dec_info.sample_rate > 0 ? static_cast<int>(dec_info.sample_rate) : 44100;
+        const int src_ch = dec_info.channel > 0 ? static_cast<int>(dec_info.channel) : 2;
+        const int16_t* pcm_in = reinterpret_cast<const int16_t*>(out_buf.data());
+        const size_t total_samples = out_frame.decoded_size / sizeof(int16_t);
+        const size_t src_frames = total_samples / src_ch;
+        if (src_frames == 0) continue;
+
+        mono_pcm.resize(src_frames);
+        if (src_ch == 2) {
+            for (size_t i = 0; i < src_frames; ++i) {
+                mono_pcm[i] = static_cast<int16_t>((static_cast<int32_t>(pcm_in[2 * i]) + pcm_in[2 * i + 1]) / 2);
+            }
+        } else {
+            std::memcpy(mono_pcm.data(), pcm_in, src_frames * sizeof(int16_t));
+        }
+
+        const size_t dst_frames = std::max<size_t>(1, (src_frames * dst_rate) / src_rate);
+        resampled_pcm.resize(dst_frames * dst_ch);
+        for (size_t i = 0; i < dst_frames; ++i) {
+            float src_pos = (static_cast<float>(i) * src_rate) / dst_rate;
+            size_t idx = static_cast<size_t>(src_pos);
+            float frac = src_pos - static_cast<float>(idx);
+            int16_t s0 = mono_pcm[std::min(idx, src_frames - 1)];
+            int16_t s1 = mono_pcm[std::min(idx + 1, src_frames - 1)];
+            int16_t sample = static_cast<int16_t>(s0 + (s1 - s0) * frac);
+            if (dst_ch == 2) {
+                resampled_pcm[2 * i] = sample;
+                resampled_pcm[2 * i + 1] = sample;
+            } else {
+                resampled_pcm[i] = sample;
+            }
+        }
+
+        codec->OutputData(resampled_pcm);
+    }
+
+    if (fp) fclose(fp);
+    if (http) http->Close();
+    esp_mp3_dec_close(dec_handle);
+    ESP_LOGI(TAG, "Playback finished: %s", title.c_str());
+}

@@ -119,7 +119,7 @@ static esp_err_t upload_post_handler(httpd_req_t* req) {
         return ESP_FAIL;
     }
 
-    char buf[1024];
+    char buf[512];
     int remaining = req->content_len;
     while (remaining > 0) {
         int recv_len = httpd_req_recv(req, buf, std::min(remaining, (int)sizeof(buf)));

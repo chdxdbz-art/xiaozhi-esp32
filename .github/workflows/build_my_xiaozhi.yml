@@ -33,7 +33,3 @@ jobs:
         with:
           name: my-xiaozhi-firmware
           path: build/my_xiaozhi_merged.bin
-        uses: actions/upload-artifact@v4
-        with:
-          name: my-xiaozhi-firmware
-          path: build/my_xiaozhi_merged.bin

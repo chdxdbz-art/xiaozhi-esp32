@@ -3,11 +3,13 @@
 #include <esp_vfs_fat.h>
 #include <sdmmc_cmd.h>
 #include <driver/spi_common.h>
+#include <driver/gpio.h>
 #include <dirent.h>
 #include <sys/stat.h>
-#include <cstdio>
-#include <cstring>
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 static const char* TAG = "SdNovel";
 static const char* MOUNT_POINT = "/sdcard";
@@ -18,7 +20,6 @@ static const char* MOUNT_POINT = "/sdcard";
 #define SD_PIN_SCK  GPIO_NUM_12
 #define SD_PIN_MISO GPIO_NUM_13
 
-// 极简中文上传网页
 static const char* UPLOAD_HTML = R"rawliteral(
 <!DOCTYPE html>
 <html lang="zh-CN">
@@ -50,13 +51,30 @@ async function up(){
   msg.innerText = '正在上传 ' + f.name + '，请勿关闭页面...';
   try {
     const res = await fetch('/upload?name=' + encodeURIComponent(f.name), { method: 'POST', body: f });
-    msg.innerText = res.ok ? '✅ 上传成功：' + f.name : '❌ 上传失败';
+    msg.innerText = res.ok ? '✅ 上传成功：' + f.name : '❌ 上传失败（请确认已插好 FAT32 格式 SD 卡）';
   } catch(e) { msg.innerText = '❌ 网络错误：' + e; }
 }
 </script>
 </body>
 </html>
 )rawliteral";
+
+static std::string UrlDecode(const char* src) {
+    std::string out;
+    while (*src) {
+        if (*src == '%' && src[1] && src[2]) {
+            char hex[3] = {src[1], src[2], '\0'};
+            out.push_back(static_cast<char>(std::strtol(hex, nullptr, 16)));
+            src += 3;
+        } else if (*src == '+') {
+            out.push_back(' ');
+            src++;
+        } else {
+            out.push_back(*src++);
+        }
+    }
+    return out;
+}
 
 bool SdNovelManager::InitSdCard() {
     if (sd_mounted_) return true;
@@ -68,7 +86,7 @@ bool SdNovelManager::InitSdCard() {
     };
 
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
-    host.slot = SPI2_HOST; // 使用 SPI2，避免与彩屏 SPI3 冲突
+    host.slot = SPI2_HOST; // 使用 SPI2，与彩屏 SPI3 互不冲突
 
     spi_bus_config_t bus_cfg = {};
     bus_cfg.mosi_io_num = SD_PIN_MOSI;
@@ -107,15 +125,24 @@ static esp_err_t index_get_handler(httpd_req_t* req) {
 }
 
 static esp_err_t upload_post_handler(httpd_req_t* req) {
-    char query[128] = {0};
-    char filename[96] = "novel.txt";
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
-        httpd_query_key_value(query, "name", filename, sizeof(filename));
+    if (!SdNovelManager::GetInstance().InitSdCard()) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
     }
 
-    std::string filepath = std::string(MOUNT_POINT) + "/" + filename;
+    char query[192] = {0};
+    char raw_name[160] = "novel.txt";
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        httpd_query_key_value(query, "name", raw_name, sizeof(raw_name));
+    }
+
+    std::string decoded_name = UrlDecode(raw_name);
+    if (decoded_name.empty()) decoded_name = "novel.txt";
+    std::string filepath = std::string(MOUNT_POINT) + "/" + decoded_name;
+
     FILE* fp = fopen(filepath.c_str(), "wb");
     if (!fp) {
+        ESP_LOGE(TAG, "Failed to open file for writing: %s", filepath.c_str());
         httpd_resp_send_500(req);
         return ESP_FAIL;
     }
@@ -204,13 +231,14 @@ std::string SdNovelManager::ReadNextPage(const std::string& filename) {
     long offset = LoadBookmark(filename);
     fseek(fp, offset, SEEK_SET);
 
-    // 每次读取约 450 字节（约 150~200 个汉字，朗读节奏最自然）
+    // 每次读取约 450 字节（约 150~200 个汉字，朗读与屏幕翻页节奏最自然）
     char buf[451] = {0};
     size_t read_len = fread(buf, 1, 450, fp);
     fclose(fp);
 
     if (read_len == 0) {
         auto_reading_ = false;
+        pending_next_page_ = false;
         return "这本小说已经全部读完了。";
     }
 
@@ -230,5 +258,6 @@ std::string SdNovelManager::ReadNextPage(const std::string& filename) {
 
 void SdNovelManager::SetAutoRead(bool enable, const std::string& filename) {
     auto_reading_ = enable;
+    if (!enable) pending_next_page_ = false;
     if (!filename.empty()) current_book_ = filename;
 }

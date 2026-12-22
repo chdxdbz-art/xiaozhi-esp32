@@ -21,7 +21,7 @@ public:
     // 获取 SD 卡里所有 .txt 小说列表
     std::string ListNovels();
 
-    // 读取指定小说的下一页（约 300 字节，自动防中文乱码并保存进度）
+    // 读取指定小说的下一页（自动防中文乱码并保存进度）
     std::string ReadNextPage(const std::string& filename);
 
     // 自动连播状态控制
@@ -29,12 +29,21 @@ public:
     bool IsAutoReading() const { return auto_reading_; }
     std::string GetCurrentBook() const { return current_book_; }
 
+    // 播放完毕后触发下一页的标志位
+    void SetPendingNextPage(bool pending) { pending_next_page_ = pending; }
+    bool ConsumePendingNextPage() {
+        bool v = pending_next_page_;
+        pending_next_page_ = false;
+        return v;
+    }
+
 private:
     SdNovelManager() = default;
     ~SdNovelManager() = default;
 
     bool sd_mounted_ = false;
     bool auto_reading_ = false;
+    bool pending_next_page_ = false;
     std::string current_book_;
     httpd_handle_t server_ = nullptr;
 

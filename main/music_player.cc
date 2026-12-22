@@ -1,3 +1,5 @@
+#include <cctype>
+#include <memory>
 #include "music_player.h"
 #include "application.h"
 #include "board.h"
@@ -69,7 +71,8 @@ std::string MusicPlayer::ListLocalSongs() {
         std::string name = entry->d_name;
         if (name.size() > 4) {
             std::string ext = name.substr(name.size() - 4);
-            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             if (ext == ".mp3") {
                 if (!list.empty()) list += "、";
                 list += name;
@@ -253,9 +256,15 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
         http->SetTimeout(15000);
         http->SetHeader("User-Agent", "Mozilla/5.0");
         auto opened = http->Open("GET", target);
-        auto status = opened ? http->GetStatusCode() : std::unexpected(opened.error());
-        if (!status || (*status != 200 && *status != 206)) {
+        if (!opened) {
             ESP_LOGE(TAG, "Failed to open audio stream: %s", target.c_str());
+            http->Close();
+            esp_mp3_dec_close(dec_handle);
+            return;
+        }
+        auto status = http->GetStatusCode();
+        if (!status || (*status != 200 && *status != 206)) {
+            ESP_LOGE(TAG, "Unexpected HTTP status for stream: %s", target.c_str());
             http->Close();
             esp_mp3_dec_close(dec_handle);
             return;
@@ -274,11 +283,13 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
 
     size_t buf_len = 0;
     bool eof = false;
+    bool need_more_data = false;
     esp_audio_dec_info_t dec_info = {};
-
+    
     while (!stop_requested_.load()) {
         // 1. 补满输入缓冲区
-        if (!eof && buf_len < in_buf.size() / 2) {
+        if (!eof && (need_more_data || buf_len < in_buf.size() / 2) && buf_len < in_buf.size()) {
+            need_more_data = false;
             size_t to_read = in_buf.size() - buf_len;
             int got = 0;
             if (is_local) {
@@ -294,30 +305,31 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
             }
             if (got > 0) buf_len += static_cast<size_t>(got);
         }
-
+    
         if (buf_len == 0 && eof) break;
-
+    
         // 2. 解码一帧 MP3
         esp_audio_dec_in_raw_t raw = {};
         raw.buffer = in_buf.data();
         raw.len = static_cast<uint32_t>(buf_len);
-
+    
         esp_audio_dec_out_frame_t out_frame = {};
         out_frame.buffer = out_buf.data();
         out_frame.len = static_cast<uint32_t>(out_buf.size());
-
+    
         esp_audio_err_t ret = esp_mp3_dec_decode(dec_handle, &raw, &out_frame, &dec_info);
         if (ret == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH && out_frame.needed_size > out_buf.size()) {
             out_buf.resize(out_frame.needed_size);
             continue;
         }
-
+    
         size_t consumed = raw.consumed;
         if (consumed == 0) {
-            if (ret == ESP_AUDIO_ERR_DATA_LACK && !eof) {
+            if (ret == ESP_AUDIO_ERR_DATA_LACK && !eof && buf_len < in_buf.size()) {
+                need_more_data = true;
                 continue;
             }
-            consumed = 1; // 跳过损坏字节或标签头，防止死循环
+            consumed = 1; // 缓冲已满或已到末尾仍无法解码，跳过 1 字节防死循环
         }
         if (consumed < buf_len) {
             std::memmove(in_buf.data(), in_buf.data() + consumed, buf_len - consumed);
@@ -365,6 +377,9 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
             }
         }
 
+        if (!codec->output_enabled()) {
+            codec->EnableOutput(true);
+        }
         codec->OutputData(resampled_pcm);
     }
 

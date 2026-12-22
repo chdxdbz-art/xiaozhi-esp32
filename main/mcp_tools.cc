@@ -15,6 +15,7 @@
 #include "lvgl_theme.h"
 #include "mcp_server.h"
 #include "settings.h"
+#include "sd_novel_manager.h"
 #include "web_search_format.h"
 
 #define TAG "MCP"
@@ -333,6 +334,54 @@ void McpServer::AddCommonTools() {
         SetFirecrawlToolEnabled(*this, true);
     }
 
+    // === 自定义 SD 卡小说朗读工具 ===
+    AddTool("self.novel.list",
+            "列出 SD 卡里所有可朗读的 txt 小说文件名。当用户问有哪些小说或不确定书名时先调用此工具。",
+            PropertyList(),
+            [](const PropertyList& properties) -> ReturnValue {
+                return SdNovelManager::GetInstance().ListNovels();
+            });
+
+    AddTool("self.novel.read",
+            "从 SD 卡读取并朗读指定小说（自动从上次书签进度继续）。\n"
+            "Args:\n"
+            "  `filename`: 小说完整文件名（带 .txt 后缀，如不明确先调用 self.novel.list 查询）。\n"
+            "  `mode`: 朗读模式。默认 1（模式一：自动连播并自动翻页）；仅当用户明确要求单页朗读/手动翻页时传 2。\n"
+            "重要：拿到正文后，必须严格逐字朗读，不要总结、不要评价、不要增删字词。",
+            PropertyList({
+                Property("filename", kPropertyTypeString),
+                Property("mode", kPropertyTypeInteger, 1, 1, 2)
+            }),
+            [](const PropertyList& properties) -> ReturnValue {
+                auto filename = properties["filename"].value<std::string>();
+                int mode = properties["mode"].value<int>();
+                auto& mgr = SdNovelManager::GetInstance();
+                mgr.SetAutoRead(mode == 1, filename);
+                std::string text = mgr.ReadNextPage(filename);
+                return "【请严格逐字朗读以下正文，不要添加任何开场白或点评】\n" + text;
+            });
+
+    AddTool("self.novel.next_page",
+            "继续朗读当前小说的下一页（从上次停下的进度继续）。拿到正文后必须严格逐字朗读，不要点评。",
+            PropertyList(),
+            [](const PropertyList& properties) -> ReturnValue {
+                auto& mgr = SdNovelManager::GetInstance();
+                auto book = mgr.GetCurrentBook();
+                if (book.empty()) {
+                    return "当前没有正在读的小说，请先调用 self.novel.list 查看书单并选择一本。";
+                }
+                std::string text = mgr.ReadNextPage(book);
+                return "【请严格逐字朗读以下正文，不要添加任何开场白或点评】\n" + text;
+            });
+
+    AddTool("self.novel.stop",
+            "停止自动连播小说。当用户说暂停、别读了、停止听书时调用。",
+            PropertyList(),
+            [](const PropertyList& properties) -> ReturnValue {
+                SdNovelManager::GetInstance().SetAutoRead(false);
+                return "已停止自动朗读，当前阅读进度已自动保存。";
+            });
+    
     // Restore the original tools list to the end of the tools list
     std::lock_guard lock(tools_mutex_);
     tools_.insert(tools_.end(), std::make_move_iterator(original_tools.begin()),

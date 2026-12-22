@@ -35,6 +35,7 @@ set(SOURCES "audio/audio_codec.cc"
             "protocols/websocket_protocol.cc"
             "mcp_server.cc"
             "mcp_tools.cc"
+            "sd_novel_manager.cc"
             "system_info.cc"
             "application.cc"
             "ota.cc"
@@ -1255,6 +1256,8 @@ idf_component_register(SRCS ${SOURCES}
                         efuse
                         bt
                         fatfs
+                        sdmmc
+                        esp_http_server
                         xiaozhi-fonts
                         ${MAIN_PRIV_REQUIRES_EXTRA}
                     )

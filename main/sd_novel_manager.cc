@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <algorithm>
+#include <cJSON.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -25,87 +26,96 @@ static const char* UPLOAD_HTML = R"rawliteral(
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>小智 SD 卡与音乐管理</title>
-<style>
-  body{font-family:sans-serif;max-width:480px;margin:24px auto;padding:0 16px;background:#f5f6fa;color:#333}
-  .card{background:#fff;padding:20px;border-radius:12px;box-shadow:0 2px 8px rgba(0,0,0,.08);margin-bottom:16px}
-  h2{margin-top:0;font-size:18px}
-  input[type=file],input[type=text]{width:100%;box-sizing:border-box;margin:10px 0;padding:8px;border:1px solid #ddd;border-radius:6px}
-  button{width:100%;padding:11px;background:#1677ff;color:#fff;border:none;border-radius:8px;font-size:15px;cursor:pointer}
-  .msg{margin-top:10px;font-size:14px;color:#555}
-</style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>小智本地管理</title>
+  <style>
+    body{font-family:sans-serif;max-width:520px;margin:20px auto;padding:0 14px;background:#f5f6f8;color:#222}
+    .card{background:#fff;border-radius:10px;padding:16px;margin-bottom:16px;box-shadow:0 2px 8px rgba(0,0,0,.06)}
+    h3{margin:0 0 10px;font-size:16px}
+    p{margin:6px 0;font-size:13px;color:#666}
+    button{background:#1976d2;color:#fff;border:none;border-radius:6px;padding:8px 16px;cursor:pointer;font-size:14px}
+    button:active{opacity:.85}
+    .del{background:#e53935;padding:4px 10px;font-size:13px;margin-left:8px}
+    .row{display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px solid #eee}
+  </style>
 </head>
 <body>
-<div class="card">
-  <h2>📚 SD 卡传书 / 传歌</h2>
-  <p>支持上传 UTF-8 <b>.txt</b> 小说或 <b>.mp3</b> 歌曲：</p>
-  <input type="file" id="f" accept=".txt,.mp3">
-  <button onclick="up()">开始上传</button>
-  <div id="msg" class="msg"></div>
-</div>
-<div class="card">
-  <h2>🎵 自定义在线音乐源</h2>
-  <p>填写接口模板（用 <code>%s</code> 代表歌名，留空恢复默认）：</p>
-  <input type="text" id="api" placeholder="https://api.vkeys.cn/v2/music/netease?word=%s&choose=1&quality=4">
-  <button onclick="saveApi()">保存音乐源</button>
-  <div id="apiMsg" class="msg"></div>
-</div>
+  <div class="card">
+    <h3>1. 上传小说 (.txt) / 歌曲 (.mp3) 到 SD 卡</h3>
+    <input type="file" id="file" accept=".txt,.mp3" style="margin:8px 0;width:100%">
+    <button onclick="uploadFile()">开始上传</button>
+    <p id="up_status"></p>
+  </div>
+
+  <div class="card">
+    <h3>2. 自定义在线音乐源（按顺序接力搜索）</h3>
+    <p>每行填一个接口模板（用 <code>%s</code> 代表歌名，留空保存可恢复默认）：</p>
+    <textarea id="api" rows="4" style="width:100%;box-sizing:border-box;margin:8px 0;padding:8px;border:1px solid #ddd;border-radius:6px"
+      placeholder="http://192.168.1.5:5000/music?word=%s&choose=1&#10;https://api.vkeys.cn/v2/music/netease?word=%s&choose=1&quality=4&#10;https://api.vkeys.cn/v2/music/tencent?word=%s&choose=1&quality=4"></textarea>
+    <button onclick="saveApi()">保存音乐源</button>
+    <p id="api_status"></p>
+  </div>
+
+  <div class="card">
+    <h3>3. SD 卡文件管理</h3>
+    <button onclick="loadFiles()" style="margin-bottom:10px">刷新列表</button>
+    <div id="flist" style="font-size:14px;color:#333">加载中...</div>
+  </div>
+
 <script>
-async function up(){
-  const f = document.getElementById('f').files[0];
-  if(!f){ alert('请先选择文件'); return; }
-  const msg = document.getElementById('msg');
-  msg.innerText = '正在上传 ' + f.name + '...';
+async function uploadFile() {
+  const f = document.getElementById('file').files[0];
+  const st = document.getElementById('up_status');
+  if (!f) { st.textContent = '请先选择文件'; return; }
+  st.textContent = '正在上传 ' + f.name + ' ...';
   try {
     const res = await fetch('/upload?name=' + encodeURIComponent(f.name), { method: 'POST', body: f });
-    msg.innerText = res.ok ? '✅ 上传成功：' + f.name : '❌ 上传失败（请确认已插好 FAT32 格式 SD 卡）';
-  } catch(e) { msg.innerText = '❌ 网络错误：' + e; }
+    st.textContent = res.ok ? ('上传成功：' + f.name) : '上传失败，请检查 SD 卡';
+    if (res.ok) loadFiles();
+  } catch (e) { st.textContent = '上传出错'; }
 }
-async function saveApi(){
-  const url = document.getElementById('api').value.trim();
-  const res = await fetch('/music_api', { method: 'POST', body: url });
-  document.getElementById('apiMsg').innerText = res.ok ? '✅ 已保存音乐源（立即生效）' : '❌ 保存失败';
+
+async function loadApi() {
+  try {
+    const res = await fetch('/api/music_api');
+    if (res.ok) document.getElementById('api').value = await res.text();
+  } catch (e) {}
 }
+
+async function saveApi() {
+  const st = document.getElementById('api_status');
+  const val = document.getElementById('api').value;
+  st.textContent = '保存中...';
+  try {
+    const res = await fetch('/api/music_api', { method: 'POST', body: val });
+    st.textContent = res.ok ? '已保存并立即生效！' : '保存失败';
+  } catch (e) { st.textContent = '请求失败'; }
+}
+
 async function loadFiles() {
   const el = document.getElementById('flist');
   el.textContent = '加载中...';
   try {
     const res = await fetch('/api/files');
     const files = await res.json();
-    if (!files.length) {
-      el.textContent = 'SD 卡为空（或未插卡）';
-      return;
-    }
+    if (!files.length) { el.textContent = 'SD 卡为空（或未插卡）'; return; }
     el.innerHTML = files.map(f =>
-      `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid #eee">
-        <span style="word-break:break-all">${f}</span>
-        <button onclick="delFile('${encodeURIComponent(f)}')" style="background:#e53935;color:#fff;border:none;border-radius:4px;padding:4px 10px;margin-left:8px;cursor:pointer">删除</button>
-      </div>`
+      `<div class="row"><span style="word-break:break-all">${f}</span>` +
+      `<button class="del" onclick="delFile('${encodeURIComponent(f)}')">删除</button></div>`
     ).join('');
-  } catch (e) {
-    el.textContent = '读取失败';
-  }
+  } catch (e) { el.textContent = '读取失败'; }
 }
 
 async function delFile(encodedName) {
   const name = decodeURIComponent(encodedName);
   if (!confirm('确定要删除 ' + name + ' 吗？')) return;
   const res = await fetch('/api/delete', { method: 'POST', body: name });
-  if (res.ok) {
-    loadFiles();
-  } else {
-    alert('删除失败');
-  }
+  if (res.ok) loadFiles(); else alert('删除失败');
 }
 
-window.addEventListener('load', loadFiles);
+window.addEventListener('load', () => { loadApi(); loadFiles(); });
 </script>
-<div class="card">
-    <h3>SD 卡文件管理</h3>
-    <button onclick="loadFiles()" style="margin-bottom:10px">刷新列表</button>
-    <div id="flist" style="font-size:14px;color:#333">点击刷新查看 SD 卡文件...</div>
-  </div>
 </body>
 </html>
 )rawliteral";
@@ -217,12 +227,19 @@ static esp_err_t upload_post_handler(httpd_req_t* req) {
     return ESP_OK;
 }
 
+static esp_err_t music_api_get_handler(httpd_req_t* req) {
+    std::string url = MusicPlayer::GetInstance().GetApiUrl();
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_sendstr(req, url.c_str());
+    return ESP_OK;
+}
+
 static esp_err_t music_api_post_handler(httpd_req_t* req) {
-    char buf[256] = {0};
-    size_t len = std::min<size_t>(req->content_len, sizeof(buf) - 1);
+    size_t len = std::min<size_t>(req->content_len, 1024);
+    std::string url(len, '\0');
     size_t total = 0;
     while (total < len) {
-        int recv_len = httpd_req_recv(req, buf + total, len - total);
+        int recv_len = httpd_req_recv(req, &url[total], len - total);
         if (recv_len <= 0) {
             if (recv_len == HTTPD_SOCK_ERR_TIMEOUT) continue;
             httpd_resp_send_500(req);
@@ -230,8 +247,7 @@ static esp_err_t music_api_post_handler(httpd_req_t* req) {
         }
         total += static_cast<size_t>(recv_len);
     }
-    buf[total] = '\0';
-    std::string url(buf);
+    url.resize(total);
     while (!url.empty() && (url.back() == '\r' || url.back() == '\n' || url.back() == ' ')) {
         url.pop_back();
     }
@@ -275,13 +291,10 @@ static esp_err_t delete_post_handler(httpd_req_t* req) {
         return ESP_FAIL;
     }
     name.resize(recv_len);
-
-    // 防路径穿越安全校验，只允许删 /sdcard 根目录下的文件
     if (name.empty() || name.find('/') != std::string::npos || name.find("..") != std::string::npos) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid filename");
         return ESP_FAIL;
     }
-
     std::string full_path = "/sdcard/" + name;
     if (remove(full_path.c_str()) == 0) {
         httpd_resp_sendstr(req, "OK");
@@ -305,22 +318,18 @@ bool SdNovelManager::StartWebServer() {
     httpd_uri_t upload_uri = { .uri = "/upload", .method = HTTP_POST, .handler = upload_post_handler, .user_ctx = nullptr };
     httpd_register_uri_handler(server_, &index_uri);
     httpd_register_uri_handler(server_, &upload_uri);
-    httpd_uri_t music_api_uri = { .uri = "/music_api", .method = HTTP_POST, .handler = music_api_post_handler, .user_ctx = nullptr };
-    httpd_register_uri_handler(server_, &music_api_uri);
-    httpd_uri_t files_uri = {
-        .uri = "/api/files",
-        .method = HTTP_GET,
-        .handler = files_get_handler,
-        .user_ctx = nullptr
-    };
+    httpd_uri_t music_api_get = { .uri = "/api/music_api", .method = HTTP_GET, .handler = music_api_get_handler, .user_ctx = nullptr };
+    httpd_register_uri_handler(server, &music_api_get);
+
+    httpd_uri_t music_api_post = { .uri = "/api/music_api", .method = HTTP_POST, .handler = music_api_post_handler, .user_ctx = nullptr };
+    httpd_register_uri_handler(server, &music_api_post);
+
+    httpd_uri_t files_uri = { .uri = "/api/files", .method = HTTP_GET, .handler = files_get_handler, .user_ctx = nullptr };
     httpd_register_uri_handler(server, &files_uri);
-    httpd_uri_t delete_uri = {
-        .uri = "/api/delete",
-        .method = HTTP_POST,
-        .handler = delete_post_handler,
-        .user_ctx = nullptr
-    };
+
+    httpd_uri_t delete_uri = { .uri = "/api/delete", .method = HTTP_POST, .handler = delete_post_handler, .user_ctx = nullptr };
     httpd_register_uri_handler(server, &delete_uri);
+   
     ESP_LOGI(TAG, "Novel Wi-Fi web uploader started on port 80");
     return true;
 }

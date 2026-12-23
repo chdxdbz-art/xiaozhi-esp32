@@ -28,6 +28,7 @@ jobs:
           echo 'CONFIG_CUSTOM_WAKE_WORD="xiao su rou"' >> sdkconfig.defaults
           echo 'CONFIG_CUSTOM_WAKE_WORD_DISPLAY="小酥肉"' >> sdkconfig.defaults
           echo 'CONFIG_SR_MN_CN_MULTINET7_QUANT=y' >> sdkconfig.defaults
+          echo 'CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=10' >> sdkconfig.defaults
           idf.py set-target esp32s3
           idf.py build
           idf.py merge-bin -o my_xiaozhi_merged.bin

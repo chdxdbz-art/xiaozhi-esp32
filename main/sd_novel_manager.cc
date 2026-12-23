@@ -67,7 +67,45 @@ async function saveApi(){
   const res = await fetch('/music_api', { method: 'POST', body: url });
   document.getElementById('apiMsg').innerText = res.ok ? '✅ 已保存音乐源（立即生效）' : '❌ 保存失败';
 }
+async function loadFiles() {
+  const el = document.getElementById('flist');
+  el.textContent = '加载中...';
+  try {
+    const res = await fetch('/api/files');
+    const files = await res.json();
+    if (!files.length) {
+      el.textContent = 'SD 卡为空（或未插卡）';
+      return;
+    }
+    el.innerHTML = files.map(f =>
+      `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid #eee">
+        <span style="word-break:break-all">${f}</span>
+        <button onclick="delFile('${encodeURIComponent(f)}')" style="background:#e53935;color:#fff;border:none;border-radius:4px;padding:4px 10px;margin-left:8px;cursor:pointer">删除</button>
+      </div>`
+    ).join('');
+  } catch (e) {
+    el.textContent = '读取失败';
+  }
+}
+
+async function delFile(encodedName) {
+  const name = decodeURIComponent(encodedName);
+  if (!confirm('确定要删除 ' + name + ' 吗？')) return;
+  const res = await fetch('/api/delete', { method: 'POST', body: name });
+  if (res.ok) {
+    loadFiles();
+  } else {
+    alert('删除失败');
+  }
+}
+
+window.addEventListener('load', loadFiles);
 </script>
+<div class="card">
+    <h3>SD 卡文件管理</h3>
+    <button onclick="loadFiles()" style="margin-bottom:10px">刷新列表</button>
+    <div id="flist" style="font-size:14px;color:#333">点击刷新查看 SD 卡文件...</div>
+  </div>
 </body>
 </html>
 )rawliteral";
@@ -202,6 +240,57 @@ static esp_err_t music_api_post_handler(httpd_req_t* req) {
     return ESP_OK;
 }
 
+static esp_err_t files_get_handler(httpd_req_t* req) {
+    cJSON* arr = cJSON_CreateArray();
+    if (SdNovelManager::GetInstance().InitSdCard()) {
+        DIR* dir = opendir("/sdcard");
+        if (dir) {
+            struct dirent* entry;
+            while ((entry = readdir(dir)) != nullptr) {
+                std::string name = entry->d_name;
+                if (name == "." || name == "..") continue;
+                cJSON_AddItemToArray(arr, cJSON_CreateString(name.c_str()));
+            }
+            closedir(dir);
+        }
+    }
+    char* str = cJSON_PrintUnformatted(arr);
+    cJSON_Delete(arr);
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_sendstr(req, str ? str : "[]");
+    if (str) free(str);
+    return ESP_OK;
+}
+
+static esp_err_t delete_post_handler(httpd_req_t* req) {
+    if (!SdNovelManager::GetInstance().InitSdCard()) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    size_t len = std::min<size_t>(req->content_len, 255);
+    std::string name(len, '\0');
+    int recv_len = httpd_req_recv(req, &name[0], len);
+    if (recv_len <= 0) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    name.resize(recv_len);
+
+    // 防路径穿越安全校验，只允许删 /sdcard 根目录下的文件
+    if (name.empty() || name.find('/') != std::string::npos || name.find("..") != std::string::npos) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid filename");
+        return ESP_FAIL;
+    }
+
+    std::string full_path = "/sdcard/" + name;
+    if (remove(full_path.c_str()) == 0) {
+        httpd_resp_sendstr(req, "OK");
+        return ESP_OK;
+    }
+    httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Delete failed");
+    return ESP_FAIL;
+}
+
 bool SdNovelManager::StartWebServer() {
     if (server_ != nullptr) return true;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
@@ -218,6 +307,20 @@ bool SdNovelManager::StartWebServer() {
     httpd_register_uri_handler(server_, &upload_uri);
     httpd_uri_t music_api_uri = { .uri = "/music_api", .method = HTTP_POST, .handler = music_api_post_handler, .user_ctx = nullptr };
     httpd_register_uri_handler(server_, &music_api_uri);
+    httpd_uri_t files_uri = {
+        .uri = "/api/files",
+        .method = HTTP_GET,
+        .handler = files_get_handler,
+        .user_ctx = nullptr
+    };
+    httpd_register_uri_handler(server, &files_uri);
+    httpd_uri_t delete_uri = {
+        .uri = "/api/delete",
+        .method = HTTP_POST,
+        .handler = delete_post_handler,
+        .user_ctx = nullptr
+    };
+    httpd_register_uri_handler(server, &delete_uri);
     ESP_LOGI(TAG, "Novel Wi-Fi web uploader started on port 80");
     return true;
 }

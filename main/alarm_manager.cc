@@ -150,7 +150,7 @@ std::string AlarmManager::SetSleepSchedule(bool enable, int start_hour, int star
     settings.SetInt("sleep_e", sleep_end_min_);
 
     if (!enable) return "已关闭定时深度睡眠。";
-    char buf[64];
+    char buf[160];
     snprintf(buf, sizeof(buf), "已开启定时深度睡眠：每天 %02d:%02d 到 %02d:%02d 休眠，其余时间保持待机。",
              sleep_start_min_ / 60, sleep_start_min_ % 60,
              sleep_end_min_ / 60, sleep_end_min_ % 60);

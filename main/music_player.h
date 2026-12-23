@@ -2,9 +2,17 @@
 #define MUSIC_PLAYER_H
 
 #include <atomic>
+#include <mutex>
 #include <string>
+#include <vector>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+
+struct FavoriteSong {
+    std::string song;
+    std::string artist;
+    int index = 1;
+};
 
 class MusicPlayer {
 public:
@@ -13,21 +21,13 @@ public:
         return instance;
     }
 
-    // 在线免会员搜歌并流式播放
-    std::string PlayOnline(const std::string& song_name, const std::string& artist = "");
-
-    // 播放 SD 卡里的本地 MP3 文件
+    std::string PlayOnline(const std::string& song_name, const std::string& artist = "", int index = 1);
+    std::string ManageFavorites(const std::string& action, const std::string& song_name = "");
     std::string PlayLocal(const std::string& filename);
-
-    // 列出 SD 卡里所有 .mp3 歌曲
     std::string ListLocalSongs();
-
-    // 停止当前播放（语音打断或喊暂停时调用）
     void Stop();
 
     bool IsPlaying() const { return playing_.load(); }
-
-    // 获取/保存自定义音乐接口地址（存 NVS，网页可随时修改）
     std::string GetApiUrl();
     void SetApiUrl(const std::string& url);
 
@@ -39,15 +39,24 @@ private:
     std::atomic<bool> stop_requested_{false};
     TaskHandle_t task_handle_ = nullptr;
 
+    std::mutex meta_mtx_;
+    FavoriteSong current_song_;
+
     struct PlayTaskParams {
         bool is_local = false;
-        std::string target; // 本地文件路径 或 在线 MP3 URL
-        std::string title;  // 屏幕显示的歌名
+        bool is_fav_loop = false;
+        std::string target;
+        std::string title;
     };
 
     static void PlayTaskEntry(void* arg);
     void RunPlayback(const PlayTaskParams& params);
     void StreamAndDecode(bool is_local, const std::string& target, const std::string& title);
+
+    bool ResolveOnlineUrl(const std::string& song_name, const std::string& artist, int index,
+                          std::string& out_url, std::string& out_title);
+    std::vector<FavoriteSong> LoadFavorites();
+    void SaveFavorites(const std::vector<FavoriteSong>& favs);
 };
 
 #endif // MUSIC_PLAYER_H

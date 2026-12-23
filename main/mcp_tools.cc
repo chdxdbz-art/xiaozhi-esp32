@@ -385,19 +385,37 @@ void McpServer::AddCommonTools() {
 
     // === 自定义免会员在线音乐 + SD 卡本地放歌工具 ===
     AddTool("self.music.play_song",
-         "在线免会员搜索并播放歌曲。当用户想听歌、点歌时优先调用此工具。\n"
-         "Args:\n"
-         "  `song_name`: 歌曲名称。\n"
-         "  `artist`: 歌手名称（可选，不知道就传空字符串）。",
-         PropertyList({
-             Property("song_name", kPropertyTypeString),
-             Property("artist", kPropertyTypeString, "")
-         }),
-         [](const PropertyList& properties) -> ReturnValue {
-             auto song = properties["song_name"].value<std::string>();
-             auto artist = properties["artist"].value<std::string>();
-             return MusicPlayer::GetInstance().PlayOnline(song, artist);
-         });
+            "在线免会员搜索并播放真实网络歌曲。当用户想听歌、点歌或嫌当前版本不对想换下一个搜索结果时必须调用此工具。\n"
+            "Args:\n"
+            "  `song_name`: 歌曲名称。\n"
+            "  `artist`: 歌手名称（尽量填，不知道就传空字符串）。\n"
+            "  `index`: 搜索结果序号（默认1；用户说换下一个版本/第2个时传2、3等）。",
+            PropertyList({
+                Property("song_name", kPropertyTypeString),
+                Property("artist", kPropertyTypeString, ""),
+                Property("index", kPropertyTypeInteger, 1, 1, 10)
+            }),
+            [](const PropertyList& properties) -> ReturnValue {
+                auto song = properties["song_name"].value<std::string>();
+                auto artist = properties["artist"].value<std::string>();
+                int index = properties["index"].value<int>();
+                return MusicPlayer::GetInstance().PlayOnline(song, artist, index);
+            });
+
+    AddTool("self.music.favorites",
+            "管理本地音乐收藏夹（支持收藏当前歌、查看、列表循环播放、删除）。\n"
+            "Args:\n"
+            "  `action`: 可选值 'add'(收藏当前歌), 'list'(查看列表), 'play_loop'(列表循环播放), 'remove'(删除)。\n"
+            "  `song_name`: 仅在 remove 时填写要删除的歌名，其余传空字符串。",
+            PropertyList({
+                Property("action", kPropertyTypeString),
+                Property("song_name", kPropertyTypeString, "")
+            }),
+            [](const PropertyList& properties) -> ReturnValue {
+                return MusicPlayer::GetInstance().ManageFavorites(
+                    properties["action"].value<std::string>(),
+                    properties["song_name"].value<std::string>());
+            });
 
     AddTool("self.music.list_local",
          "列出 SD 卡里所有本地 MP3 歌曲。",

@@ -14,17 +14,19 @@
 #include <atomic>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
 
 static const char* TAG = "MusicPlayer";
-static const char* DEFAULT_MUSIC_API = "https://api.vkeys.cn/v2/music/netease?word=%s&choose=1&quality=4";
+static const char* DEFAULT_MUSIC_API =
+    "https://api.vkeys.cn/v2/music/netease?word=%s&choose=1&quality=4\n"
+    "https://api.vkeys.cn/v2/music/tencent?word=%s&choose=1&quality=4";
 
 namespace {
 
-// 128KB PSRAM 环形缓冲区：把网络下载和音频解码彻底解耦，消除卡顿
 struct PsramRingBuffer {
     uint8_t* data = nullptr;
     size_t capacity = 128 * 1024;
@@ -130,18 +132,22 @@ void DownloadTaskEntry(void* arg) {
             http->SetTimeout(15000);
             http->SetHeader("User-Agent", "Mozilla/5.0");
             auto opened = http->Open("GET", args->target);
-            auto status = opened ? http->GetStatusCode() : std::unexpected(opened.error());
-            if (status && (*status == 200 || *status == 206)) {
-                while (!args->stop_flag->load()) {
-                    size_t free_sp = args->rb->FreeSpace();
-                    if (free_sp < 2048) {
-                        vTaskDelay(pdMS_TO_TICKS(10));
-                        continue;
+            if (opened) {
+                auto status = http->GetStatusCode();
+                if (status && (*status == 200 || *status == 206)) {
+                    while (!args->stop_flag->load()) {
+                        size_t free_sp = args->rb->FreeSpace();
+                        if (free_sp < 2048) {
+                            vTaskDelay(pdMS_TO_TICKS(10));
+                            continue;
+                        }
+                        size_t to_read = std::min(tmp.size(), free_sp);
+                        auto ret = http->Read(reinterpret_cast<char*>(tmp.data()), to_read);
+                        if (!ret || *ret <= 0) break;
+                        args->rb->Write(tmp.data(), static_cast<size_t>(*ret));
                     }
-                    size_t to_read = std::min(tmp.size(), free_sp);
-                    auto ret = http->Read(reinterpret_cast<char*>(tmp.data()), to_read);
-                    if (!ret || *ret <= 0) break;
-                    args->rb->Write(tmp.data(), static_cast<size_t>(*ret));
+                } else {
+                    ESP_LOGE(TAG, "Download task unexpected status: %s", args->target.c_str());
                 }
             } else {
                 ESP_LOGE(TAG, "Download task failed to open stream: %s", args->target.c_str());
@@ -197,6 +203,208 @@ void MusicPlayer::Stop() {
     }
 }
 
+std::vector<FavoriteSong> MusicPlayer::LoadFavorites() {
+    std::vector<FavoriteSong> favs;
+    Settings settings("music", false);
+    std::string json_str = settings.GetString("favs");
+    if (json_str.empty()) return favs;
+
+    cJSON* arr = cJSON_Parse(json_str.c_str());
+    if (!cJSON_IsArray(arr)) {
+        if (arr) cJSON_Delete(arr);
+        return favs;
+    }
+    cJSON* item = nullptr;
+    cJSON_ArrayForEach(item, arr) {
+        cJSON* s = cJSON_GetObjectItem(item, "s");
+        cJSON* a = cJSON_GetObjectItem(item, "a");
+        cJSON* i = cJSON_GetObjectItem(item, "i");
+        if (cJSON_IsString(s) && s->valuestring) {
+            FavoriteSong f;
+            f.song = s->valuestring;
+            f.artist = (cJSON_IsString(a) && a->valuestring) ? a->valuestring : "";
+            f.index = cJSON_IsNumber(i) ? i->valueint : 1;
+            favs.push_back(f);
+        }
+    }
+    cJSON_Delete(arr);
+    return favs;
+}
+
+void MusicPlayer::SaveFavorites(const std::vector<FavoriteSong>& favs) {
+    cJSON* arr = cJSON_CreateArray();
+    for (const auto& f : favs) {
+        cJSON* obj = cJSON_CreateObject();
+        cJSON_AddStringToObject(obj, "s", f.song.c_str());
+        cJSON_AddStringToObject(obj, "a", f.artist.c_str());
+        cJSON_AddNumberToObject(obj, "i", f.index);
+        cJSON_AddItemToArray(arr, obj);
+    }
+    char* str = cJSON_PrintUnformatted(arr);
+    cJSON_Delete(arr);
+    if (str) {
+        Settings settings("music", true);
+        settings.SetString("favs", str);
+        free(str);
+    }
+}
+
+bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::string& artist, int index,
+                                   std::string& out_url, std::string& out_title) {
+    auto network = Board::GetInstance().GetNetwork();
+    if (!network) return false;
+
+    std::string keyword = artist.empty() ? song_name : (song_name + " " + artist);
+    std::string all_apis = GetApiUrl();
+
+    std::vector<std::string> api_list;
+    size_t start = 0;
+    while (start < all_apis.size()) {
+        size_t end = all_apis.find('\n', start);
+        std::string line = (end == std::string::npos) ? all_apis.substr(start) : all_apis.substr(start, end - start);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        while (!line.empty() && line.front() == ' ') line.erase(line.begin());
+        if (!line.empty()) api_list.push_back(line);
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+
+    auto extract_str = [](cJSON* obj, const char* key) -> std::string {
+        if (!obj) return "";
+        cJSON* item = cJSON_GetObjectItem(obj, key);
+        return (cJSON_IsString(item) && item->valuestring) ? std::string(item->valuestring) : "";
+    };
+
+    for (size_t i = 0; i < api_list.size(); ++i) {
+        std::string req_url = api_list[i];
+        size_t pos = req_url.find("%s");
+        if (pos != std::string::npos) {
+            req_url.replace(pos, 2, UrlEncode(keyword));
+        } else {
+            req_url += UrlEncode(keyword);
+        }
+        if (index > 1) {
+            size_t cpos = req_url.find("choose=1");
+            if (cpos != std::string::npos) {
+                req_url.replace(cpos, 8, "choose=" + std::to_string(index));
+            }
+        }
+
+        ESP_LOGI(TAG, "Trying music source [%u/%u]: %s",
+                 static_cast<unsigned>(i + 1), static_cast<unsigned>(api_list.size()), req_url.c_str());
+
+        auto http = network->CreateHttp(4);
+        if (!http) continue;
+        http->SetTimeout(6000);
+        http->SetHeader("User-Agent", "Mozilla/5.0");
+        if (auto opened = http->Open("GET", req_url); !opened) {
+            http->Close();
+            continue;
+        }
+        auto status = http->GetStatusCode();
+        if (!status || *status != 200) {
+            http->Close();
+            continue;
+        }
+
+        std::string body = http->ReadAll();
+        http->Close();
+
+        cJSON* root = cJSON_Parse(body.c_str());
+        if (!root) continue;
+
+        cJSON* data = cJSON_GetObjectItem(root, "data");
+        if (cJSON_IsArray(data) && cJSON_GetArraySize(data) > 0) {
+            data = cJSON_GetArrayItem(data, 0);
+        }
+
+        out_url = extract_str(data, "url");
+        if (out_url.empty()) out_url = extract_str(data, "audio_url");
+        if (out_url.empty()) out_url = extract_str(root, "url");
+        if (out_url.empty()) out_url = extract_str(root, "audio_url");
+
+        if (!out_url.empty()) {
+            out_title = song_name;
+            std::string api_title = extract_str(data, "song");
+            if (api_title.empty()) api_title = extract_str(data, "name");
+            if (api_title.empty()) api_title = extract_str(data, "title");
+            std::string api_singer = extract_str(data, "singer");
+            if (api_singer.empty()) api_singer = extract_str(data, "artist");
+            if (!api_title.empty()) {
+                out_title = api_singer.empty() ? api_title : (api_title + " - " + api_singer);
+            }
+            cJSON_Delete(root);
+            return true;
+        }
+        cJSON_Delete(root);
+    }
+
+    return false;
+}
+
+std::string MusicPlayer::ManageFavorites(const std::string& action, const std::string& song_name) {
+    auto favs = LoadFavorites();
+
+    if (action == "add") {
+        FavoriteSong cur;
+        {
+            std::lock_guard<std::mutex> lock(meta_mtx_);
+            cur = current_song_;
+        }
+        if (cur.song.empty()) {
+            return "当前没有正在播放的在线歌曲，先点一首歌再收藏吧。";
+        }
+        for (const auto& f : favs) {
+            if (f.song == cur.song && f.artist == cur.artist && f.index == cur.index) {
+                return "《" + cur.song + "》已经在你的收藏夹里了。";
+            }
+        }
+        if (favs.size() >= 20) {
+            favs.erase(favs.begin());
+        }
+        favs.push_back(cur);
+        SaveFavorites(favs);
+        return "已将《" + cur.song + "》加入本地收藏夹（共 " + std::to_string(favs.size()) + " 首）。";
+    }
+
+    if (action == "list") {
+        if (favs.empty()) return "你的本地收藏夹还是空的。";
+        std::string res = "本地收藏夹共有 " + std::to_string(favs.size()) + " 首歌：";
+        for (size_t i = 0; i < favs.size(); ++i) {
+            if (i > 0) res += "、";
+            res += favs[i].song;
+        }
+        return res;
+    }
+
+    if (action == "remove") {
+        if (song_name.empty()) return "请告诉我要删除哪首歌。";
+        size_t before = favs.size();
+        favs.erase(std::remove_if(favs.begin(), favs.end(), [&](const FavoriteSong& f) {
+            return f.song.find(song_name) != std::string::npos;
+        }), favs.end());
+        if (favs.size() == before) return "收藏夹里没找到《" + song_name + "》。";
+        SaveFavorites(favs);
+        return "已将《" + song_name + "》从收藏夹移除。";
+    }
+
+    if (action == "play_loop") {
+        if (favs.empty()) return "你的收藏夹还是空的，听歌时喊我收藏就可以加入。";
+        Stop();
+        stop_requested_.store(false);
+        playing_.store(true);
+        auto* params = new PlayTaskParams{false, true, "", "我的收藏夹"};
+        if (xTaskCreate(PlayTaskEntry, "music_play", 8192, params, 5, &task_handle_) != pdPASS) {
+            delete params;
+            playing_.store(false);
+            return "启动收藏夹循环播放失败。";
+        }
+        return "好的，马上开始列表循环播放你的收藏夹（共 " + std::to_string(favs.size()) + " 首）。";
+    }
+
+    return "不支持的收藏夹操作。";
+}
+
 std::string MusicPlayer::ListLocalSongs() {
     if (!SdNovelManager::GetInstance().InitSdCard()) {
         return "未检测到 SD 卡，请先插好 SD 卡。";
@@ -237,7 +445,7 @@ std::string MusicPlayer::PlayLocal(const std::string& filename) {
     stop_requested_.store(false);
     playing_.store(true);
 
-    auto* params = new PlayTaskParams{true, path, filename};
+    auto* params = new PlayTaskParams{true, false, path, filename};
     if (xTaskCreate(PlayTaskEntry, "music_play", 8192, params, 5, &task_handle_) != pdPASS) {
         delete params;
         playing_.store(false);
@@ -246,82 +454,23 @@ std::string MusicPlayer::PlayLocal(const std::string& filename) {
     return "好的，马上播放本地歌曲：" + filename;
 }
 
-std::string MusicPlayer::PlayOnline(const std::string& song_name, const std::string& artist) {
-    auto network = Board::GetInstance().GetNetwork();
-    auto http = network ? network->CreateHttp(4) : nullptr;
-    if (!http) {
-        return "当前网络不可用，无法在线搜歌。";
-    }
-
-    std::string keyword = artist.empty() ? song_name : (song_name + " " + artist);
-    std::string api_tpl = GetApiUrl();
-    std::string req_url = api_tpl;
-    size_t pos = req_url.find("%s");
-    if (pos != std::string::npos) {
-        req_url.replace(pos, 2, UrlEncode(keyword));
-    } else {
-        req_url += UrlEncode(keyword);
-    }
-
-    ESP_LOGI(TAG, "Searching music: %s", req_url.c_str());
-    http->SetTimeout(10000);
-    http->SetHeader("User-Agent", "Mozilla/5.0");
-    if (auto opened = http->Open("GET", req_url); !opened) {
-        return "连接音乐接口失败，可在局域网网页更换音乐源地址。";
-    }
-    auto status = http->GetStatusCode();
-    if (!status || *status != 200) {
-        http->Close();
-        return "音乐接口返回异常，请稍后再试或更换音乐源。";
-    }
-
-    std::string body = http->ReadAll();
-    http->Close();
-
-    cJSON* root = cJSON_Parse(body.c_str());
-    if (!root) {
-        return "音乐接口返回格式无法解析。";
-    }
-
+std::string MusicPlayer::PlayOnline(const std::string& song_name, const std::string& artist, int index) {
     std::string mp3_url;
-    std::string title = song_name;
-
-    auto extract_str = [](cJSON* obj, const char* key) -> std::string {
-        if (!obj) return "";
-        cJSON* item = cJSON_GetObjectItem(obj, key);
-        return (cJSON_IsString(item) && item->valuestring) ? std::string(item->valuestring) : "";
-    };
-
-    cJSON* data = cJSON_GetObjectItem(root, "data");
-    if (cJSON_IsArray(data) && cJSON_GetArraySize(data) > 0) {
-        data = cJSON_GetArrayItem(data, 0);
+    std::string title;
+    if (!ResolveOnlineUrl(song_name, artist, index, mp3_url, title)) {
+        return "所有在线音源均未找到《" + song_name + "》的可用链接。";
     }
 
-    mp3_url = extract_str(data, "url");
-    if (mp3_url.empty()) mp3_url = extract_str(data, "audio_url");
-    if (mp3_url.empty()) mp3_url = extract_str(root, "url");
-    if (mp3_url.empty()) mp3_url = extract_str(root, "audio_url");
-
-    std::string api_title = extract_str(data, "song");
-    if (api_title.empty()) api_title = extract_str(data, "name");
-    if (api_title.empty()) api_title = extract_str(data, "title");
-    std::string api_singer = extract_str(data, "singer");
-    if (api_singer.empty()) api_singer = extract_str(data, "artist");
-    if (!api_title.empty()) {
-        title = api_singer.empty() ? api_title : (api_title + " - " + api_singer);
-    }
-
-    cJSON_Delete(root);
-
-    if (mp3_url.empty()) {
-        return "未找到《" + song_name + "》的免费播放链接（可能是 VIP 版权受限，可传 MP3 到 SD 卡播放）。";
+    {
+        std::lock_guard<std::mutex> lock(meta_mtx_);
+        current_song_ = {song_name, artist, index};
     }
 
     Stop();
     stop_requested_.store(false);
     playing_.store(true);
 
-    auto* params = new PlayTaskParams{false, mp3_url, title};
+    auto* params = new PlayTaskParams{false, false, mp3_url, title};
     if (xTaskCreate(PlayTaskEntry, "music_play", 8192, params, 5, &task_handle_) != pdPASS) {
         delete params;
         playing_.store(false);
@@ -340,7 +489,6 @@ void MusicPlayer::PlayTaskEntry(void* arg) {
 }
 
 void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
-    // 稍等云端切到 Speaking 说完“即将为您播放”
     vTaskDelay(pdMS_TO_TICKS(800));
     for (int i = 0; i < 60 && !stop_requested_.load(); ++i) {
         auto state = Application::GetInstance().GetDeviceState();
@@ -351,17 +499,41 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
     }
     if (stop_requested_.load()) return;
 
-    // 关键：播放期间切到高性能模式，关闭 Wi-Fi 省电休眠，消除网络抖动
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
-    std::string ui_msg = "♪ 正在播放：" + params.title;
-    Application::GetInstance().Schedule([ui_msg]() {
-        auto display = Board::GetInstance().GetDisplay();
-        if (display) display->SetChatMessage("assistant", ui_msg.c_str());
-    });
-
-    StreamAndDecode(params.is_local, params.target, params.title);
+    if (params.is_fav_loop) {
+        auto favs = LoadFavorites();
+        size_t idx = 0;
+        int fail_streak = 0;
+        while (!stop_requested_.load() && !favs.empty()) {
+            const auto& f = favs[idx % favs.size()];
+            std::string url, title;
+            if (ResolveOnlineUrl(f.song, f.artist, f.index, url, title)) {
+                fail_streak = 0;
+                {
+                    std::lock_guard<std::mutex> lock(meta_mtx_);
+                    current_song_ = f;
+                }
+                std::string ui_msg = "♪ 收藏循环：" + title;
+                Application::GetInstance().Schedule([ui_msg]() {
+                    auto display = Board::GetInstance().GetDisplay();
+                    if (display) display->SetChatMessage("assistant", ui_msg.c_str());
+                });
+                StreamAndDecode(false, url, title);
+            } else {
+                if (++fail_streak >= static_cast<int>(favs.size())) break;
+            }
+            idx++;
+        }
+    } else {
+        std::string ui_msg = "♪ 正在播放：" + params.title;
+        Application::GetInstance().Schedule([ui_msg]() {
+            auto display = Board::GetInstance().GetDisplay();
+            if (display) display->SetChatMessage("assistant", ui_msg.c_str());
+        });
+        StreamAndDecode(params.is_local, params.target, params.title);
+    }
 
     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
 
@@ -388,7 +560,6 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
         return;
     }
 
-    // 启动后台下载线程（与解码线程分离）
     std::atomic<bool> dl_stop{false};
     std::atomic<bool> dl_done{false};
     auto* dl_args = new DownloadTaskArgs{&rb, &dl_stop, &dl_done, is_local, target};
@@ -399,7 +570,6 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
         return;
     }
 
-    // 预缓冲 16KB（约 1 秒音频）再开唱，彻底避免开头卡顿
     for (int i = 0; i < 300 && !stop_requested_.load(); ++i) {
         if (rb.Available() >= 16384 || rb.IsEof()) break;
         vTaskDelay(pdMS_TO_TICKS(10));
@@ -506,7 +676,6 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
         codec->OutputData(resampled_pcm);
     }
 
-    // 通知下载线程退出并等待它安全结束，防止释放环形缓冲时崩溃
     dl_stop.store(true);
     while (!dl_done.load()) {
         vTaskDelay(pdMS_TO_TICKS(10));

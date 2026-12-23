@@ -888,6 +888,7 @@ MusicPlayer::GetInstance().Stop();
 AlarmManager::GetInstance().StopRinging();
 
 void Application::HandleToggleChatEvent() {
+    MusicPlayer::GetInstance().Stop();
     auto state = GetDeviceState();
     AlarmManager::GetInstance().StopRinging();
     

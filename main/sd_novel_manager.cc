@@ -319,19 +319,20 @@ bool SdNovelManager::StartWebServer() {
     httpd_register_uri_handler(server_, &index_uri);
     httpd_register_uri_handler(server_, &upload_uri);
     httpd_uri_t music_api_get = { .uri = "/api/music_api", .method = HTTP_GET, .handler = music_api_get_handler, .user_ctx = nullptr };
-    httpd_register_uri_handler(server, &music_api_get);
-
+    httpd_register_uri_handler(server_, &music_api_get);
+  
     httpd_uri_t music_api_post = { .uri = "/api/music_api", .method = HTTP_POST, .handler = music_api_post_handler, .user_ctx = nullptr };
-    httpd_register_uri_handler(server, &music_api_post);
+    httpd_register_uri_handler(server_, &music_api_post);
 
     httpd_uri_t files_uri = { .uri = "/api/files", .method = HTTP_GET, .handler = files_get_handler, .user_ctx = nullptr };
-    httpd_register_uri_handler(server, &files_uri);
+    httpd_register_uri_handler(server_, &files_uri);
 
     httpd_uri_t delete_uri = { .uri = "/api/delete", .method = HTTP_POST, .handler = delete_post_handler, .user_ctx = nullptr };
-    httpd_register_uri_handler(server, &delete_uri);
+    httpd_register_uri_handler(server_, &delete_uri);
    
     ESP_LOGI(TAG, "Novel Wi-Fi web uploader started on port 80");
     return true;
+
 }
 
 std::string SdNovelManager::ListNovels() {

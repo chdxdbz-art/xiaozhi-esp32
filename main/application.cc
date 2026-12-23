@@ -10,6 +10,7 @@
 #include "settings.h"
 #include "sd_novel_manager.h"
 #include "music_player.h"
+#include "alarm_manager.h"
 #include "system_info.h"
 #include "text_glyph_payload.h"
 #include "websocket_protocol.h"
@@ -300,6 +301,7 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
+            AlarmManager::GetInstance().OnClockTick();
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 
@@ -321,6 +323,7 @@ void Application::HandleNetworkConnectedEvent() {
     ESP_LOGI(TAG, "Network connected");
     SdNovelManager::GetInstance().InitSdCard();
     SdNovelManager::GetInstance().StartWebServer();
+    AlarmManager::GetInstance().Init();
     auto state = GetDeviceState();
 
     if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
@@ -886,7 +889,8 @@ AlarmManager::GetInstance().StopRinging();
 
 void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
-
+    AlarmManager::GetInstance().StopRinging();
+    
     if (state == kDeviceStateNotifying) {
         StopNotification();
         state = kDeviceStateIdle;
@@ -1007,6 +1011,7 @@ void Application::HandleWakeWordDetectedEvent() {
     }
 
     MusicPlayer::GetInstance().Stop();
+    AlarmManager::GetInstance().StopRinging();
     
     auto state = GetDeviceState();
     auto wake_word = audio_service_.GetLastWakeWord();

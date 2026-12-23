@@ -17,6 +17,7 @@
 #include "settings.h"
 #include "sd_novel_manager.h"
 #include "music_player.h"
+#include "alarm_manager.h"
 #include "web_search_format.h"
 
 #define TAG "MCP"
@@ -439,6 +440,70 @@ void McpServer::AddCommonTools() {
          [](const PropertyList& properties) -> ReturnValue {
              MusicPlayer::GetInstance().Stop();
              return "已停止播放音乐。";
+         });
+
+    // === 本地真闹钟 + 定时深度睡眠工具 ===
+ AddTool("self.alarm.set_countdown",
+         "设置一个本地倒计时闹钟（断网也能准时响）。\n"
+         "Args:\n  `minutes`: 多少分钟后响铃。\n  `label`: 提醒事项。",
+         PropertyList({
+             Property("minutes", kPropertyTypeInteger, 1, 1440),
+             Property("label", kPropertyTypeString, "时间到了")
+         }),
+         [](const PropertyList& properties) -> ReturnValue {
+             return AlarmManager::GetInstance().SetCountdown(
+                 properties["minutes"].value<int>(),
+                 properties["label"].value<std::string>());
+         });
+
+ AddTool("self.alarm.set_time",
+         "设置一个指定时间点的本地闹钟（24小时制，断网也能准时响）。\n"
+         "Args:\n  `hour`: 小时(0-23)。\n  `minute`: 分钟(0-59)。\n  `label`: 提醒事项。",
+         PropertyList({
+             Property("hour", kPropertyTypeInteger, 0, 23),
+             Property("minute", kPropertyTypeInteger, 0, 59),
+             Property("label", kPropertyTypeString, "闹钟时间到了")
+         }),
+         [](const PropertyList& properties) -> ReturnValue {
+             return AlarmManager::GetInstance().SetTimeAlarm(
+                 properties["hour"].value<int>(),
+                 properties["minute"].value<int>(),
+                 properties["label"].value<std::string>());
+         });
+
+ AddTool("self.alarm.list",
+         "查询当前已设置的所有本地闹钟。",
+         PropertyList(),
+         [](const PropertyList& properties) -> ReturnValue {
+             return AlarmManager::GetInstance().ListAlarms();
+         });
+
+ AddTool("self.alarm.clear",
+         "清空/取消所有本地闹钟。",
+         PropertyList(),
+         [](const PropertyList& properties) -> ReturnValue {
+             return AlarmManager::GetInstance().ClearAlarms();
+         });
+
+ AddTool("self.power.set_sleep_schedule",
+         "设置每天定时深度睡眠省电时段（休眠期间如有闹钟会自动提前醒来）。\n"
+         "Args:\n  `enable`: 是否开启。\n  `start_hour`: 开始小时(0-23)。\n"
+         "  `start_minute`: 开始分钟(0-59)。\n  `end_hour`: 结束小时(0-23)。\n"
+         "  `end_minute`: 结束分钟(0-59)。",
+         PropertyList({
+             Property("enable", kPropertyTypeBoolean),
+             Property("start_hour", kPropertyTypeInteger, 1, 0, 23),
+             Property("start_minute", kPropertyTypeInteger, 0, 0, 59),
+             Property("end_hour", kPropertyTypeInteger, 8, 0, 23),
+             Property("end_minute", kPropertyTypeInteger, 30, 0, 59)
+         }),
+         [](const PropertyList& properties) -> ReturnValue {
+             return AlarmManager::GetInstance().SetSleepSchedule(
+                 properties["enable"].value<bool>(),
+                 properties["start_hour"].value<int>(),
+                 properties["start_minute"].value<int>(),
+                 properties["end_hour"].value<int>(),
+                 properties["end_minute"].value<int>());
          });
     
     // Restore the original tools list to the end of the tools list

@@ -881,6 +881,9 @@ void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT
 
 void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
 
+MusicPlayer::GetInstance().Stop();
+AlarmManager::GetInstance().StopRinging();
+
 void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
 

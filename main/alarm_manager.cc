@@ -161,6 +161,11 @@ void AlarmManager::StopRinging() {
     if (!ringing_) return;
     ringing_ = false;
     ring_seconds_ = 0;
+    if (saved_volume_ >= 0) {
+        auto codec = Board::GetInstance().GetAudioCodec();
+        if (codec) codec->SetOutputVolume(saved_volume_);
+        saved_volume_ = -1;
+    }
     auto display = Board::GetInstance().GetDisplay();
     if (display) display->SetChatMessage("system", "");
 }

@@ -170,13 +170,13 @@ void AlarmManager::OnClockTick() {
     time_t now = time(nullptr);
     if (now < 1700000000) return; // 等待网络时间同步完成
 
-    // 1. 正在响铃：每 3 秒响一次提示音，最多响 60 秒自动停
+// 1. 正在响铃：每 2 秒响一次提示音，最多响 180 秒自动停
     if (ringing_) {
-        if (ring_seconds_ % 3 == 0) {
+        if (ring_seconds_ % 2 == 0) {
             Application::GetInstance().PlaySound(Lang::Sounds::OGG_EXCLAMATION);
         }
         ring_seconds_++;
-        if (ring_seconds_ >= 60) {
+        if (ring_seconds_ >= 180) {
             StopRinging();
         }
         return;

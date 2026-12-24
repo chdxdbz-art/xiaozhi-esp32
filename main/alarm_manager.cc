@@ -5,6 +5,7 @@
 #include "display.h"
 #include "music_player.h"
 #include "settings.h"
+#include "audio_codec.h"
 
 #include <cJSON.h>
 #include <driver/gpio.h>
@@ -161,11 +162,14 @@ void AlarmManager::StopRinging() {
     if (!ringing_) return;
     ringing_ = false;
     ring_seconds_ = 0;
+    sleep_grace_until_ = time(nullptr) + 180; // 关闹钟后 3 分钟内不进入深度睡眠
+
     if (saved_volume_ >= 0) {
         auto codec = Board::GetInstance().GetAudioCodec();
         if (codec) codec->SetOutputVolume(saved_volume_);
         saved_volume_ = -1;
     }
+
     auto display = Board::GetInstance().GetDisplay();
     if (display) display->SetChatMessage("system", "");
 }
@@ -173,9 +177,9 @@ void AlarmManager::StopRinging() {
 void AlarmManager::OnClockTick() {
     if (!initialized_) return;
     time_t now = time(nullptr);
-    if (now < 1700000000) return; // 等待网络时间同步完成
+    if (now < 1700000000) return;
 
-// 1. 正在响铃：每 2 秒响一次提示音，最多响 180 秒自动停
+    // 1. 正在响铃：每 2 秒响一次提示音，最多响 180 秒（3 分钟）自动停
     if (ringing_) {
         if (ring_seconds_ % 2 == 0) {
             Application::GetInstance().PlaySound(Lang::Sounds::OGG_EXCLAMATION);
@@ -201,8 +205,9 @@ void AlarmManager::OnClockTick() {
             auto codec = Board::GetInstance().GetAudioCodec();
             if (codec) {
                 saved_volume_ = codec->output_volume();
-                codec->SetOutputVolume(85); // 闹钟响铃音量，觉得太大可改 70
+                codec->SetOutputVolume(85); // 闹钟响铃音量（觉得太大可改 70）
             }
+
             auto display = Board::GetInstance().GetDisplay();
             if (display) {
                 std::string msg = "⏰ 闹钟：" + ringing_label_;
@@ -226,6 +231,7 @@ void AlarmManager::OnClockTick() {
 
 void AlarmManager::CheckDeepSleep(time_t now) {
     if (!sleep_enabled_) return;
+    if (now < sleep_grace_until_) return; // 刚关闹钟 3 分钟内不睡
     if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) return;
     if (MusicPlayer::GetInstance().IsPlaying()) return;
 

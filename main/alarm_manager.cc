@@ -193,6 +193,11 @@ void AlarmManager::OnClockTick() {
             changed = true;
 
             MusicPlayer::GetInstance().Stop();
+            auto codec = Board::GetInstance().GetAudioCodec();
+            if (codec) {
+                saved_volume_ = codec->output_volume();
+                codec->SetOutputVolume(85); // 闹钟响铃音量，觉得太大可改 70
+            }
             auto display = Board::GetInstance().GetDisplay();
             if (display) {
                 std::string msg = "⏰ 闹钟：" + ringing_label_;

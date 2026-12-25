@@ -1011,6 +1011,7 @@ void Application::HandleWakeWordDetectedEvent() {
     }
 
     MusicPlayer::GetInstance().Stop();
+    MusicPlayer::GetInstance().PauseForVoice();
     AlarmManager::GetInstance().StopRinging();
     SdNovelManager::GetInstance().SetAutoRead(false);
     

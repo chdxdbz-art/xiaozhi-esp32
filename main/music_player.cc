@@ -1,4 +1,5 @@
 #include "music_player.h"
+#include "alarm_manager.h"
 #include "application.h"
 #include "board.h"
 #include "display.h"
@@ -31,8 +32,15 @@ static const char* DEFAULT_MUSIC_API =
 
 namespace {
 
-std::mutex g_cover_mtx;
+struct LyricLine {
+    uint64_t time_ms;
+    std::string text;
+};
+
+std::mutex g_meta_mtx;
 std::string g_current_cover_url;
+std::string g_current_lrc_raw;
+std::vector<LyricLine> g_current_lyrics;
 
 struct PsramRingBuffer {
     uint8_t* data = nullptr;
@@ -141,19 +149,17 @@ void DownloadTaskEntry(void* arg) {
         auto network = Board::GetInstance().GetNetwork();
         auto http = network ? network->CreateHttp(4) : nullptr;
         if (http) {
-            http->SetTimeout(3000);  // 缩短超时，打断/停歌时秒退不卡主线程
+            http->SetTimeout(3000);
             http->SetHeader("User-Agent", "Mozilla/5.0");
             auto opened = http->Open("GET", args->target);
             if (opened) {
                 auto status = http->GetStatusCode();
                 if (status && (*status == 200 || *status == 206)) {
                     while (!args->stop_flag->load()) {
-                        // 语音插话时暂停网络拉取，把 Wi-Fi 带宽 100% 让给 AI 说话
                         if (args->pause_flag->load()) {
                             vTaskDelay(pdMS_TO_TICKS(50));
                             continue;
                         }
-                        // 缓冲区已有 192KB 以上余量时适度节流，不占满 Wi-Fi 接收队列
                         if (args->rb->Available() > 192 * 1024) {
                             vTaskDelay(pdMS_TO_TICKS(30));
                             continue;
@@ -218,6 +224,91 @@ std::string OptimizeCoverUrl(std::string url) {
     return url;
 }
 
+std::string FetchLrcText(const std::string& raw) {
+    if (raw.empty()) return "";
+    if (raw.rfind("http://", 0) != 0 && raw.rfind("https://", 0) != 0) {
+        return raw;
+    }
+    auto network = Board::GetInstance().GetNetwork();
+    if (!network) return "";
+    auto http = network->CreateHttp(3);
+    if (!http) return "";
+    http->SetTimeout(2500);
+    http->SetHeader("User-Agent", "Mozilla/5.0");
+    std::string out;
+    if (auto opened = http->Open("GET", raw); opened) {
+        auto status = http->GetStatusCode();
+        if (status && *status == 200) {
+            char buf[512];
+            while (out.size() < 24576) {
+                auto r = http->Read(buf, sizeof(buf));
+                if (!r || *r <= 0) break;
+                out.append(buf, static_cast<size_t>(*r));
+            }
+        }
+    }
+    http->Close();
+    return out;
+}
+
+std::vector<LyricLine> ParseLrc(const std::string& lrc_text) {
+    std::vector<LyricLine> lines;
+    if (lrc_text.empty()) return lines;
+
+    size_t pos = 0;
+    while (pos < lrc_text.size()) {
+        size_t end = lrc_text.find('\n', pos);
+        std::string line = (end == std::string::npos) ? lrc_text.substr(pos) : lrc_text.substr(pos, end - pos);
+        pos = (end == std::string::npos) ? lrc_text.size() : (end + 1);
+
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (line.empty()) continue;
+
+        std::vector<uint64_t> timestamps;
+        size_t cursor = 0;
+        while (cursor < line.size() && line[cursor] == '[') {
+            size_t close = line.find(']', cursor + 1);
+            if (close == std::string::npos) break;
+            std::string tag = line.substr(cursor + 1, close - cursor - 1);
+            int mm = 0, ss = 0, frac = 0;
+            size_t colon = tag.find(':');
+            if (colon != std::string::npos && colon > 0 && std::isdigit(static_cast<unsigned char>(tag[0]))) {
+                mm = std::atoi(tag.substr(0, colon).c_str());
+                std::string sec_part = tag.substr(colon + 1);
+                size_t dot = sec_part.find('.');
+                if (dot != std::string::npos) {
+                    ss = std::atoi(sec_part.substr(0, dot).c_str());
+                    std::string fstr = sec_part.substr(dot + 1);
+                    if (fstr.size() == 1) frac = std::atoi(fstr.c_str()) * 100;
+                    else if (fstr.size() == 2) frac = std::atoi(fstr.c_str()) * 10;
+                    else if (fstr.size() >= 3) frac = std::atoi(fstr.substr(0, 3).c_str());
+                } else {
+                    ss = std::atoi(sec_part.c_str());
+                }
+                timestamps.push_back(static_cast<uint64_t>(mm) * 60000ULL +
+                                     static_cast<uint64_t>(ss) * 1000ULL +
+                                     static_cast<uint64_t>(frac));
+                cursor = close + 1;
+            } else {
+                break;
+            }
+        }
+
+        if (timestamps.empty()) continue;
+        std::string text = line.substr(cursor);
+        while (!text.empty() && text.front() == ' ') text.erase(text.begin());
+        if (text.empty()) continue;
+
+        for (uint64_t ts : timestamps) {
+            lines.push_back({ts, text});
+        }
+    }
+
+    std::sort(lines.begin(), lines.end(),
+              [](const LyricLine& a, const LyricLine& b) { return a.time_ms < b.time_ms; });
+    return lines;
+}
+
 void ShowSongCoverIfAvailable(const std::string& cover_url) {
 #ifdef HAVE_LVGL
     if (cover_url.empty()) return;
@@ -276,6 +367,8 @@ void ShowSongCoverIfAvailable(const std::string& cover_url) {
             display->SetPreviewImage(std::move(img));
         }
     });
+#else
+    (void)cover_url;
 #endif
 }
 
@@ -308,6 +401,7 @@ void MusicPlayer::Stop() {
     for (int i = 0; i < 60 && playing_.load(); ++i) {
         vTaskDelay(pdMS_TO_TICKS(50));
     }
+    has_lyrics_.store(false);
 }
 
 std::vector<FavoriteSong> MusicPlayer::LoadFavorites() {
@@ -428,6 +522,7 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
     std::string fallback_url;
     std::string fallback_title;
     std::string fallback_cover;
+    std::string fallback_lrc;
 
     for (size_t i = 0; i < api_list.size(); ++i) {
         bool is_lan_api = IsLocalLanUrl(api_list[i]);
@@ -498,12 +593,19 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
                 if (candidate_cover.empty()) candidate_cover = extract_str(root, "cover");
                 candidate_cover = OptimizeCoverUrl(candidate_cover);
 
+                std::string candidate_lrc = extract_str(data, "lrc");
+                if (candidate_lrc.empty()) candidate_lrc = extract_str(data, "lyric");
+                if (candidate_lrc.empty()) candidate_lrc = extract_str(data, "lyrics");
+                if (candidate_lrc.empty()) candidate_lrc = extract_str(root, "lrc");
+                if (candidate_lrc.empty()) candidate_lrc = extract_str(root, "lyric");
+
                 if (index <= 1 && !is_lan_api &&
                     (is_preview_track(data) || is_small_audio_file(candidate_url))) {
                     if (fallback_url.empty()) {
                         fallback_url = candidate_url;
                         fallback_title = candidate_title;
                         fallback_cover = candidate_cover;
+                        fallback_lrc = candidate_lrc;
                     }
                     cJSON_Delete(root);
                     continue;
@@ -512,8 +614,9 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
                 out_url = candidate_url;
                 out_title = candidate_title;
                 {
-                    std::lock_guard<std::mutex> lock(g_cover_mtx);
+                    std::lock_guard<std::mutex> lock(g_meta_mtx);
                     g_current_cover_url = candidate_cover;
+                    g_current_lrc_raw = candidate_lrc;
                 }
                 cJSON_Delete(root);
                 return true;
@@ -526,8 +629,9 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
         out_url = fallback_url;
         out_title = fallback_title;
         {
-            std::lock_guard<std::mutex> lock(g_cover_mtx);
+            std::lock_guard<std::mutex> lock(g_meta_mtx);
             g_current_cover_url = fallback_cover;
+            g_current_lrc_raw = fallback_lrc;
         }
         return true;
     }
@@ -632,13 +736,16 @@ std::string MusicPlayer::PlayLocal(const std::string& filename) {
     fclose(test_fp);
 
     {
-        std::lock_guard<std::mutex> lock(g_cover_mtx);
+        std::lock_guard<std::mutex> lock(g_meta_mtx);
         g_current_cover_url.clear();
+        g_current_lrc_raw.clear();
+        g_current_lyrics.clear();
     }
 
     Stop();
     stop_requested_.store(false);
     paused_for_voice_.store(false);
+    has_lyrics_.store(false);
     playing_.store(true);
 
     auto* params = new PlayTaskParams{true, false, path, filename};
@@ -686,7 +793,7 @@ void MusicPlayer::PlayTaskEntry(void* arg) {
 }
 
 void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
-    bool is_alarm = (params.is_local && params.title == "alarm.mp3");
+    bool is_alarm = (params.is_local && AlarmManager::GetInstance().IsRinging());
 
     if (!is_alarm) {
         vTaskDelay(pdMS_TO_TICKS(1500));
@@ -711,6 +818,30 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
+    auto prepare_track_ui = [&](const std::string& title) {
+        std::string cover_url;
+        std::string lrc_raw;
+        {
+            std::lock_guard<std::mutex> lock(g_meta_mtx);
+            cover_url = g_current_cover_url;
+            lrc_raw = g_current_lrc_raw;
+        }
+        std::vector<LyricLine> parsed = ParseLrc(FetchLrcText(lrc_raw));
+        {
+            std::lock_guard<std::mutex> lock(g_meta_mtx);
+            g_current_lyrics = parsed;
+        }
+        bool has_lrc = !parsed.empty();
+        has_lyrics_.store(has_lrc);
+
+        ShowSongCoverIfAvailable(cover_url);
+        std::string ui_msg = has_lrc ? ("♪ " + title) : ("♪ " + title + "\n（无歌词）");
+        Application::GetInstance().Schedule([ui_msg]() {
+            auto display = Board::GetInstance().GetDisplay();
+            if (display) display->SetChatMessage("assistant", ui_msg.c_str());
+        });
+    };
+
     if (params.is_fav_loop) {
         auto favs = LoadFavorites();
         size_t idx = 0;
@@ -725,17 +856,7 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
                     std::lock_guard<std::mutex> lock(meta_mtx_);
                     current_song_ = f;
                 }
-                std::string cover_url;
-                {
-                    std::lock_guard<std::mutex> lock(g_cover_mtx);
-                    cover_url = g_current_cover_url;
-                }
-                ShowSongCoverIfAvailable(cover_url);
-                std::string ui_msg = "♪ 收藏循环：" + title;
-                Application::GetInstance().Schedule([ui_msg]() {
-                    auto display = Board::GetInstance().GetDisplay();
-                    if (display) display->SetChatMessage("assistant", ui_msg.c_str());
-                });
+                prepare_track_ui(title);
                 StreamAndDecode(false, url, title);
                 if (!stop_requested_.load()) vTaskDelay(pdMS_TO_TICKS(300));
             } else {
@@ -746,20 +867,12 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
         }
     } else {
         if (!is_alarm) {
-            std::string cover_url;
-            {
-                std::lock_guard<std::mutex> lock(g_cover_mtx);
-                cover_url = g_current_cover_url;
-            }
-            ShowSongCoverIfAvailable(cover_url);
-            std::string ui_msg = "♪ 正在播放：" + params.title;
-            Application::GetInstance().Schedule([ui_msg]() {
-                auto display = Board::GetInstance().GetDisplay();
-                if (display) display->SetChatMessage("assistant", ui_msg.c_str());
-            });
+            prepare_track_ui(params.title);
         }
         StreamAndDecode(params.is_local, params.target, params.title);
     }
+
+    has_lyrics_.store(false);
 
     if (!is_alarm) {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
@@ -805,6 +918,14 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
+    std::vector<LyricLine> lyrics;
+    {
+        std::lock_guard<std::mutex> lock(g_meta_mtx);
+        lyrics = g_current_lyrics;
+    }
+    uint64_t played_frames = 0;
+    int last_lrc_idx = -1;
+
     codec->EnableOutput(true);
     const int dst_rate = codec->output_sample_rate() > 0 ? codec->output_sample_rate() : 24000;
     const int dst_ch = codec->output_channels() > 0 ? codec->output_channels() : 1;
@@ -819,7 +940,6 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
     esp_audio_dec_info_t dec_info = {};
 
     while (!stop_requested_.load()) {
-        // 检测到语音唤醒/AI 插话时：立即暂停播放和下载，让出全部带宽与喇叭；AI 说完回到待机后自动续播
         auto dev_state = Application::GetInstance().GetDeviceState();
         if (paused_for_voice_.load() || dev_state != kDeviceStateIdle) {
             dl_pause.store(true);
@@ -835,7 +955,7 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
                 auto st = Application::GetInstance().GetDeviceState();
                 bool grace_over = (esp_timer_get_time() - pause_start_us_.load()) > 1500000;
                 if (st == kDeviceStateIdle && grace_over) {
-                    if (++idle_streak >= 15) break;  // 确认稳定回到待机 1.5 秒再续播
+                    if (++idle_streak >= 15) break;
                 } else {
                     idle_streak = 0;
                 }
@@ -845,11 +965,20 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
             if (stop_requested_.load()) break;
 
             codec->EnableOutput(true);
-            std::string ui_msg = "♪ 正在播放：" + title;
-            Application::GetInstance().Schedule([ui_msg]() {
-                auto display = Board::GetInstance().GetDisplay();
-                if (display) display->SetChatMessage("assistant", ui_msg.c_str());
-            });
+            if (!AlarmManager::GetInstance().IsRinging()) {
+                std::string ui_msg;
+                if (lyrics.empty()) {
+                    ui_msg = "♪ " + title + "\n（无歌词）";
+                } else if (last_lrc_idx >= 0 && static_cast<size_t>(last_lrc_idx) < lyrics.size()) {
+                    ui_msg = "♪ " + title + "\n" + lyrics[last_lrc_idx].text;
+                } else {
+                    ui_msg = "♪ " + title;
+                }
+                Application::GetInstance().Schedule([ui_msg]() {
+                    auto display = Board::GetInstance().GetDisplay();
+                    if (display) display->SetChatMessage("assistant", ui_msg.c_str());
+                });
+            }
             continue;
         }
 
@@ -947,6 +1076,24 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
 
         if (!codec->output_enabled()) codec->EnableOutput(true);
         codec->OutputData(resampled_pcm);
+        played_frames += dst_frames;
+
+        if (!lyrics.empty() && !AlarmManager::GetInstance().IsRinging()) {
+            uint64_t played_ms = (played_frames * 1000ULL) / static_cast<uint64_t>(dst_rate);
+            int cur_idx = last_lrc_idx;
+            while (cur_idx + 1 < static_cast<int>(lyrics.size()) &&
+                   played_ms >= lyrics[static_cast<size_t>(cur_idx + 1)].time_ms) {
+                cur_idx++;
+            }
+            if (cur_idx >= 0 && cur_idx != last_lrc_idx) {
+                last_lrc_idx = cur_idx;
+                std::string ui_msg = "♪ " + title + "\n" + lyrics[static_cast<size_t>(cur_idx)].text;
+                Application::GetInstance().Schedule([ui_msg]() {
+                    auto display = Board::GetInstance().GetDisplay();
+                    if (display) display->SetChatMessage("assistant", ui_msg.c_str());
+                });
+            }
+        }
     }
 
     if (Application::GetInstance().GetDeviceState() != kDeviceStateSpeaking) {

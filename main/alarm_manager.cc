@@ -167,7 +167,13 @@ void AlarmManager::StopRinging() {
     if (!ringing_) return;
     ringing_ = false;
     ring_seconds_ = 0;
+    sd_gap_seconds_ = 0;
     sleep_grace_until_ = time(nullptr) + 180; // 关闹钟后 3 分钟内不进入深度睡眠
+
+    if (using_sd_ringtone_) {
+        using_sd_ringtone_ = false;
+        MusicPlayer::GetInstance().Stop();
+    }
 
     if (saved_volume_ >= 0) {
         auto codec = Board::GetInstance().GetAudioCodec();
@@ -185,18 +191,34 @@ void AlarmManager::OnClockTick() {
     time_t now = time(nullptr);
     if (now < 1700000000) return;
 
-    // 1. 正在响铃：每 2 秒响一次提示音，最多响 180 秒（3 分钟）自动停
+    // 1. 正在响铃：最长响 180 秒（3 分钟）自动停
     if (ringing_) {
-        if (ring_seconds_ % 2 == 0) {
-            auto codec = Board::GetInstance().GetAudioCodec();
-            if (codec && !codec->output_enabled()) {
-                codec->EnableOutput(true);
-            }
-            Application::GetInstance().PlaySound(Lang::Sounds::OGG_EXCLAMATION);
-        }
         ring_seconds_++;
         if (ring_seconds_ >= 180) {
             StopRinging();
+            return;
+        }
+
+        if (using_sd_ringtone_) {
+            // SD 卡铃声播完一遍后留 3 秒安静空隙（方便喊“小柚子”），再循环播下一遍
+            if (MusicPlayer::GetInstance().IsPlaying()) {
+                sd_gap_seconds_ = 0;
+            } else {
+                sd_gap_seconds_++;
+                if (sd_gap_seconds_ >= 3) {
+                    sd_gap_seconds_ = 0;
+                    MusicPlayer::GetInstance().PlayLocal("alarm.mp3");
+                }
+            }
+        } else {
+            // 默认清脆提示音：每 4 秒响一声，中间留足空隙方便语音叫停
+            if (ring_seconds_ % 4 == 0) {
+                auto codec = Board::GetInstance().GetAudioCodec();
+                if (codec && !codec->output_enabled()) {
+                    codec->EnableOutput(true);
+                }
+                Application::GetInstance().PlaySound(Lang::Sounds::OGG_SUCCESS);
+            }
         }
         return;
     }
@@ -206,7 +228,9 @@ void AlarmManager::OnClockTick() {
     for (auto it = alarms_.begin(); it != alarms_.end();) {
         if (now >= it->trigger_time) {
             ringing_ = true;
-            ring_seconds_ = 1; // 立即响第一声，下一声间隔 2 秒
+            ring_seconds_ = 0;
+            sd_gap_seconds_ = 0;
+            using_sd_ringtone_ = false;
             ringing_label_ = it->label;
             it = alarms_.erase(it);
             changed = true;
@@ -217,7 +241,7 @@ void AlarmManager::OnClockTick() {
             if (codec) {
                 codec->EnableOutput(true);
                 saved_volume_ = codec->output_volume();
-                codec->SetOutputVolume(85); // 闹钟响铃音量（觉得太大可改 70）
+                codec->SetOutputVolume(70); // 70% 清晰响亮，且不容易盖住唤醒词
             }
 
             auto display = Board::GetInstance().GetDisplay();
@@ -225,8 +249,25 @@ void AlarmManager::OnClockTick() {
                 std::string msg = "⏰ 闹钟：" + ringing_label_;
                 display->SetChatMessage("system", msg.c_str());
             }
-            Application::GetInstance().PlaySound(Lang::Sounds::OGG_EXCLAMATION);
-            ESP_LOGI(TAG, "Local alarm triggered: %s", ringing_label_.c_str());
+
+            // 优先检测 SD 卡里的 alarm.mp3，没有则用默认清脆提示音
+            bool has_sd_alarm = false;
+            if (SdNovelManager::GetInstance().InitSdCard()) {
+                FILE* fp = fopen("/sdcard/alarm.mp3", "rb");
+                if (fp) {
+                    fclose(fp);
+                    has_sd_alarm = true;
+                }
+            }
+
+            if (has_sd_alarm) {
+                using_sd_ringtone_ = true;
+                MusicPlayer::GetInstance().PlayLocal("alarm.mp3");
+                ESP_LOGI(TAG, "Local alarm triggered (SD alarm.mp3): %s", ringing_label_.c_str());
+            } else {
+                Application::GetInstance().PlaySound(Lang::Sounds::OGG_SUCCESS);
+                ESP_LOGI(TAG, "Local alarm triggered (default chime): %s", ringing_label_.c_str());
+            }
             break;
         } else {
             ++it;

@@ -395,8 +395,6 @@ std::string SdNovelManager::ReadNextPage(const std::string& filename) {
     size_t read_len = fread(buf, 1, 450, fp);
     fclose(fp);
 
-    
-
     if (read_len == 0) {
         auto_reading_ = false;
         pending_next_page_ = false;
@@ -423,6 +421,7 @@ std::string SdNovelManager::ReadNextPage(const std::string& filename) {
 
     SaveBookmark(filename, offset + valid_len);
     return std::string(buf + start_pos, valid_len - start_pos);
+}
 
 void SdNovelManager::SetAutoRead(bool enable, const std::string& filename) {
     auto_reading_ = enable;

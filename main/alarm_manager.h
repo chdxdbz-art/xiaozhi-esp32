@@ -45,6 +45,7 @@ private:
     bool ringing_ = false;
     int ring_seconds_ = 0;
     int saved_volume_ = -1;
+    time_t sleep_grace_until_ = 0;
     std::string ringing_label_;
     std::vector<LocalAlarm> alarms_;
 

@@ -21,11 +21,6 @@ void AlarmManager::Init() {
     if (initialized_) return;
     initialized_ = true;
 
-    // 默认按东八区（北京时间）解析本地时间
-    if (getenv("TZ") == nullptr) {
-        setenv("TZ", "CST-8", 1);
-        tzset();
-    }
     LoadFromNvs();
     ESP_LOGI(TAG, "Initialized with %u alarms, sleep_enabled=%d (%02d:%02d-%02d:%02d)",
              static_cast<unsigned>(alarms_.size()), sleep_enabled_,
@@ -100,6 +95,9 @@ std::string AlarmManager::SetTimeAlarm(int hour, int minute, const std::string& 
 
     struct tm tm_now = {};
     localtime_r(&now, &tm_now);
+    char cur_buf[16];
+    snprintf(cur_buf, sizeof(cur_buf), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
+
     tm_now.tm_hour = hour;
     tm_now.tm_min = minute;
     tm_now.tm_sec = 0;
@@ -115,12 +113,18 @@ std::string AlarmManager::SetTimeAlarm(int hour, int minute, const std::string& 
 
     char buf[32];
     snprintf(buf, sizeof(buf), "%02d:%02d", hour, minute);
-    return "好的，已设置 " + std::string(buf) + " 的本地闹钟：" + text;
+    return "当前芯片时间 " + std::string(cur_buf) + "，已设置 " + std::string(buf) + " 的本地闹钟：" + text;
 }
 
 std::string AlarmManager::ListAlarms() {
-    if (alarms_.empty()) return "当前没有设置任何本地闹钟。";
-    std::string res = "当前本地闹钟有：";
+    time_t now = time(nullptr);
+    struct tm tm_cur = {};
+    localtime_r(&now, &tm_cur);
+    char cur_buf[16];
+    snprintf(cur_buf, sizeof(cur_buf), "%02d:%02d", tm_cur.tm_hour, tm_cur.tm_min);
+
+    if (alarms_.empty()) return "当前芯片时间 " + std::string(cur_buf) + "，没有设置任何本地闹钟。";
+    std::string res = "当前芯片时间 " + std::string(cur_buf) + "，本地闹钟有：";
     for (const auto& a : alarms_) {
         struct tm t = {};
         localtime_r(&a.trigger_time, &t);
@@ -170,6 +174,7 @@ void AlarmManager::StopRinging() {
         saved_volume_ = -1;
     }
 
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
     auto display = Board::GetInstance().GetDisplay();
     if (display) display->SetChatMessage("system", "");
 }
@@ -182,6 +187,10 @@ void AlarmManager::OnClockTick() {
     // 1. 正在响铃：每 2 秒响一次提示音，最多响 180 秒（3 分钟）自动停
     if (ringing_) {
         if (ring_seconds_ % 2 == 0) {
+            auto codec = Board::GetInstance().GetAudioCodec();
+            if (codec && !codec->output_enabled()) {
+                codec->EnableOutput(true);
+            }
             Application::GetInstance().PlaySound(Lang::Sounds::OGG_EXCLAMATION);
         }
         ring_seconds_++;
@@ -196,14 +205,16 @@ void AlarmManager::OnClockTick() {
     for (auto it = alarms_.begin(); it != alarms_.end();) {
         if (now >= it->trigger_time) {
             ringing_ = true;
-            ring_seconds_ = 0;
+            ring_seconds_ = 1; // 立即响第一声，下一声间隔 2 秒
             ringing_label_ = it->label;
             it = alarms_.erase(it);
             changed = true;
 
             MusicPlayer::GetInstance().Stop();
+            Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
             auto codec = Board::GetInstance().GetAudioCodec();
             if (codec) {
+                codec->EnableOutput(true);
                 saved_volume_ = codec->output_volume();
                 codec->SetOutputVolume(85); // 闹钟响铃音量（觉得太大可改 70）
             }

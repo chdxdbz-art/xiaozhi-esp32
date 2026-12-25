@@ -28,6 +28,7 @@ public:
     std::string ListLocalSongs();
     void Stop();
     void PauseForVoice();
+    bool HasLyrics() const { return has_lyrics_.load(); }
 
     bool IsPlaying() const { return playing_.load(); }
     std::string GetApiUrl();
@@ -41,6 +42,7 @@ private:
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> paused_for_voice_{false};
     std::atomic<int64_t> pause_start_us_{0};
+    std::atomic<bool> has_lyrics_{false};
     TaskHandle_t task_handle_ = nullptr;
 
     std::mutex meta_mtx_;

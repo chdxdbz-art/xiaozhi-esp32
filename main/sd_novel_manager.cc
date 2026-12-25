@@ -150,7 +150,12 @@ bool SdNovelManager::InitSdCard() {
 
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
     host.slot = SPI2_HOST; // 使用 SPI2，与彩屏 SPI3 互不冲突
-    host.max_freq_khz = 10000;
+    host.max_freq_khz = 4000; // 面包板杜邦线 + 电平转换模块用 4MHz 最稳定
+
+    gpio_set_pull_mode(SD_PIN_MOSI, GPIO_PULLUP_ONLY);
+    gpio_set_pull_mode(SD_PIN_MISO, GPIO_PULLUP_ONLY);
+    gpio_set_pull_mode(SD_PIN_SCK, GPIO_PULLUP_ONLY);
+    gpio_set_pull_mode(SD_PIN_CS, GPIO_PULLUP_ONLY);
   
     spi_bus_config_t bus_cfg = {};
     bus_cfg.mosi_io_num = SD_PIN_MOSI;
@@ -311,6 +316,7 @@ bool SdNovelManager::StartWebServer() {
     if (server_ != nullptr) return true;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
+    config.stack_size = 8192;
 
     if (httpd_start(&server_, &config) != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start web server");

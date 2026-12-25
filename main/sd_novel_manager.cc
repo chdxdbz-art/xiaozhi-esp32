@@ -356,6 +356,7 @@ std::string SdNovelManager::ListNovels() {
                 list += name;
             }
         }
+    }
     closedir(dir);
     return list.empty() ? "SD 卡里还没有 txt 小说，请用浏览器打开设备 IP 上传。" : ("SD 卡里的小说有：" + list);
 }

@@ -148,27 +148,30 @@ bool SdNovelManager::InitSdCard() {
         .allocation_unit_size = 16 * 1024
     };
 
-    sdmmc_host_t host = SDSPI_HOST_DEFAULT();
-    host.slot = SPI2_HOST; // 使用 SPI2，与彩屏 SPI3 互不冲突
-    host.max_freq_khz = 4000; // 面包板杜邦线 + 电平转换模块用 4MHz 最稳定
+sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+    host.slot = SPI2_HOST;
+    host.max_freq_khz = 4000;
 
-    gpio_set_pull_mode(SD_PIN_MOSI, GPIO_PULLUP_ONLY);
-    gpio_set_pull_mode(SD_PIN_MISO, GPIO_PULLUP_ONLY);
-    gpio_set_pull_mode(SD_PIN_SCK, GPIO_PULLUP_ONLY);
-    gpio_set_pull_mode(SD_PIN_CS, GPIO_PULLUP_ONLY);
-  
-    spi_bus_config_t bus_cfg = {};
-    bus_cfg.mosi_io_num = SD_PIN_MOSI;
-    bus_cfg.miso_io_num = SD_PIN_MISO;
-    bus_cfg.sclk_io_num = SD_PIN_SCK;
-    bus_cfg.quadwp_io_num = -1;
-    bus_cfg.quadhd_io_num = -1;
-    bus_cfg.max_transfer_sz = 4000;
+    static bool spi2_bus_inited = false;
+    if (!spi2_bus_inited) {
+        gpio_set_pull_mode(SD_PIN_MOSI, GPIO_PULLUP_ONLY);
+        gpio_set_pull_mode(SD_PIN_MISO, GPIO_PULLUP_ONLY);
+        gpio_set_pull_mode(SD_PIN_SCK, GPIO_PULLUP_ONLY);
 
-    esp_err_t ret = spi_bus_initialize((spi_host_device_t)host.slot, &bus_cfg, SPI_DMA_CH_AUTO);
-    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
-        ESP_LOGW(TAG, "SPI2 bus init failed: %s", esp_err_to_name(ret));
-        return false;
+        spi_bus_config_t bus_cfg = {};
+        bus_cfg.mosi_io_num = SD_PIN_MOSI;
+        bus_cfg.miso_io_num = SD_PIN_MISO;
+        bus_cfg.sclk_io_num = SD_PIN_SCK;
+        bus_cfg.quadwp_io_num = -1;
+        bus_cfg.quadhd_io_num = -1;
+        bus_cfg.max_transfer_sz = 4000;
+
+        esp_err_t init_ret = spi_bus_initialize((spi_host_device_t)host.slot, &bus_cfg, SPI_DMA_CH_AUTO);
+        if (init_ret != ESP_OK && init_ret != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(TAG, "SPI2 bus init failed: %s", esp_err_to_name(init_ret));
+            return false;
+        }
+        spi2_bus_inited = true;
     }
 
     sdspi_device_config_t slot_config = SDSPI_DEVICE_CONFIG_DEFAULT();
@@ -176,7 +179,7 @@ bool SdNovelManager::InitSdCard() {
     slot_config.host_id = (spi_host_device_t)host.slot;
 
     sdmmc_card_t* card = nullptr;
-    ret = esp_vfs_fat_sdspi_mount(MOUNT_POINT, &host, &slot_config, &mount_config, &card);
+    esp_err_t ret = esp_vfs_fat_sdspi_mount(MOUNT_POINT, &host, &slot_config, &mount_config, &card);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "SD card not mounted (maybe not inserted): %s", esp_err_to_name(ret));
         return false;

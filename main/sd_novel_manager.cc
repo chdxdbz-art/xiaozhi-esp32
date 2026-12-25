@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 static const char* TAG = "SdNovel";
 static const char* MOUNT_POINT = "/sdcard";
@@ -148,7 +149,8 @@ bool SdNovelManager::InitSdCard() {
 
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
     host.slot = SPI2_HOST; // 使用 SPI2，与彩屏 SPI3 互不冲突
-
+    host.max_freq_khz = 10000;
+  
     spi_bus_config_t bus_cfg = {};
     bus_cfg.mosi_io_num = SD_PIN_MOSI;
     bus_cfg.miso_io_num = SD_PIN_MISO;
@@ -191,8 +193,8 @@ static esp_err_t upload_post_handler(httpd_req_t* req) {
         return ESP_FAIL;
     }
 
-    char query[192] = {0};
-    char raw_name[160] = "novel.txt";
+char query[384] = {0};
+    char raw_name[320] = "novel.txt";
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
         httpd_query_key_value(query, "name", raw_name, sizeof(raw_name));
     }
@@ -208,17 +210,17 @@ static esp_err_t upload_post_handler(httpd_req_t* req) {
         return ESP_FAIL;
     }
 
-    char buf[512];
+    std::vector<char> buf(4096);
     int remaining = req->content_len;
     while (remaining > 0) {
-        int recv_len = httpd_req_recv(req, buf, std::min(remaining, (int)sizeof(buf)));
+        int recv_len = httpd_req_recv(req, buf.data(), std::min(remaining, (int)buf.size()));
         if (recv_len <= 0) {
             if (recv_len == HTTPD_SOCK_ERR_TIMEOUT) continue;
             fclose(fp);
             httpd_resp_send_500(req);
             return ESP_FAIL;
         }
-        fwrite(buf, 1, recv_len, fp);
+        fwrite(buf.data(), 1, recv_len, fp);
         remaining -= recv_len;
     }
     fclose(fp);
@@ -344,11 +346,15 @@ std::string SdNovelManager::ListNovels() {
     struct dirent* entry;
     while ((entry = readdir(dir)) != nullptr) {
         std::string name = entry->d_name;
-        if (name.size() > 4 && name.substr(name.size() - 4) == ".txt") {
-            if (!list.empty()) list += "、";
-            list += name;
+        if (name.size() > 4) {
+            std::string ext = name.substr(name.size() - 4);
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (ext == ".txt") {
+                if (!list.empty()) list += "、";
+                list += name;
+            }
         }
-    }
     closedir(dir);
     return list.empty() ? "SD 卡里还没有 txt 小说，请用浏览器打开设备 IP 上传。" : ("SD 卡里的小说有：" + list);
 }
@@ -387,25 +393,34 @@ std::string SdNovelManager::ReadNextPage(const std::string& filename) {
     size_t read_len = fread(buf, 1, 450, fp);
     fclose(fp);
 
+    
+
     if (read_len == 0) {
         auto_reading_ = false;
         pending_next_page_ = false;
         return "这本小说已经全部读完了。";
     }
 
-    // 防止截断 UTF-8 中文字符导致乱码
+    size_t start_pos = 0;
+    if (offset == 0 && read_len >= 3 &&
+        (unsigned char)buf[0] == 0xEF && (unsigned char)buf[1] == 0xBB && (unsigned char)buf[2] == 0xBF) {
+        start_pos = 3;
+    }
+
+    // 仅在读满 450 字节时检查末尾是否切断了多字节 UTF-8 汉字
     size_t valid_len = read_len;
-    while (valid_len > 0 && ((unsigned char)buf[valid_len - 1] & 0xC0) == 0x80) {
-        valid_len--;
+    if (read_len == 450) {
+        while (valid_len > start_pos && ((unsigned char)buf[valid_len - 1] & 0xC0) == 0x80) {
+            valid_len--;
+        }
+        if (valid_len > start_pos && ((unsigned char)buf[valid_len - 1] & 0x80) != 0) {
+            valid_len--;
+        }
+        if (valid_len <= start_pos) valid_len = read_len;
     }
-    if (valid_len > 0 && ((unsigned char)buf[valid_len - 1] & 0x80) != 0) {
-        valid_len--;
-    }
-    if (valid_len == 0) valid_len = read_len;
 
     SaveBookmark(filename, offset + valid_len);
-    return std::string(buf, valid_len);
-}
+    return std::string(buf + start_pos, valid_len - start_pos);
 
 void SdNovelManager::SetAutoRead(bool enable, const std::string& filename) {
     auto_reading_ = enable;

@@ -629,6 +629,7 @@ void Application::InitializeProtocol() {
 
     protocol_->OnAudioChannelClosed([this, &board]() {
         CancelTts();
+        SdNovelManager::GetInstance().SetAutoRead(false);
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         Schedule([this]() {
             auto display = Board::GetInstance().GetDisplay();
@@ -887,6 +888,7 @@ void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_
 void Application::HandleToggleChatEvent() {
     MusicPlayer::GetInstance().Stop();
     AlarmManager::GetInstance().StopRinging();
+    SdNovelManager::GetInstance().SetAutoRead(false);
     auto state = GetDeviceState();
     
     if (state == kDeviceStateNotifying) {
@@ -1010,6 +1012,7 @@ void Application::HandleWakeWordDetectedEvent() {
 
     MusicPlayer::GetInstance().Stop();
     AlarmManager::GetInstance().StopRinging();
+    SdNovelManager::GetInstance().SetAutoRead(false);
     
     auto state = GetDeviceState();
     auto wake_word = audio_service_.GetLastWakeWord();

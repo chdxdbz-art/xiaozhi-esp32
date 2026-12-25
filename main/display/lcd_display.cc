@@ -17,6 +17,8 @@
 #include <vector>
 
 #include "board.h"
+#include "music_player.h"
+#include "sd_novel_manager.h"
 
 #define TAG "LcdDisplay"
 
@@ -77,15 +79,18 @@ LcdDisplay::LcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_
     // Initialize LCD themes
     InitializeLcdThemes();
 
-    // Load theme from settings
+// Load theme from settings (默认暗色主题，黑底配正色表情最协调)
     Settings settings("display", false);
-    std::string theme_name = settings.GetString("theme", "light");
+    std::string theme_name = settings.GetString("theme", "dark");
     current_theme_ = LvglThemeManager::GetInstance().GetTheme(theme_name);
 
     // Create a timer to hide the preview image
     esp_timer_create_args_t preview_timer_args = {
         .callback =
             [](void* arg) {
+                if (MusicPlayer::GetInstance().IsPlaying()) {
+                    return; // 放歌期间保持歌曲封面常亮
+                }
                 LcdDisplay* display = static_cast<LcdDisplay*>(arg);
                 display->SetPreviewImage(nullptr);
             },
@@ -95,7 +100,6 @@ LcdDisplay::LcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_
         .skip_unhandled_events = false,
     };
     esp_timer_create(&preview_timer_args, &preview_timer_);
-}
 
 SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
                              int width, int height, int offset_x, int offset_y, bool mirror_x,
@@ -930,27 +934,33 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_style_bg_color(container_, lvgl_theme->background_color(), 0);
     lv_obj_set_style_border_color(container_, lvgl_theme->border_color(), 0);
 
-    /* Bottom layer: emoji_box_ - centered display */
+/* Bottom layer: emoji_box_ - 大尺寸居中表情容器 */
     emoji_box_ = lv_obj_create(screen);
-    lv_obj_set_size(emoji_box_, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_size(emoji_box_, 120, 120);
     lv_obj_set_style_bg_opa(emoji_box_, LV_OPA_TRANSP, 0);
     lv_obj_set_style_pad_all(emoji_box_, 0, 0);
     lv_obj_set_style_border_width(emoji_box_, 0, 0);
+    lv_obj_set_scrollbar_mode(emoji_box_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
     lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, 0);
 
     emoji_label_ = lv_label_create(emoji_box_);
     lv_obj_set_style_text_font(emoji_label_, large_icon_font, 0);
     lv_obj_set_style_text_color(emoji_label_, lvgl_theme->text_color(), 0);
     lv_label_set_text(emoji_label_, MATERIAL_SYMBOLS_ROBOT_2);
+    lv_obj_center(emoji_label_);
+    lv_obj_set_style_transform_pivot_x(emoji_label_, LV_PCT(50), 0);
+    lv_obj_set_style_transform_pivot_y(emoji_label_, LV_PCT(50), 0);
+    lv_obj_set_style_transform_scale(emoji_label_, 640, 0);
 
     emoji_image_ = lv_img_create(emoji_box_);
     lv_obj_center(emoji_image_);
     lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
 
-    /* Middle layer: preview_image_ - centered display */
+    /* Middle layer: preview_image_ - 居中大图（用于显示歌曲封面等） */
     preview_image_ = lv_image_create(screen);
-    lv_obj_set_size(preview_image_, width_ / 2, height_ / 2);
-    lv_obj_align(preview_image_, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_size(preview_image_, 160, 160);
+    lv_obj_align(preview_image_, LV_ALIGN_CENTER, 0, -25);
     lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
 
     /* Layer 1: Top bar - for status icons */
@@ -1034,7 +1044,7 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_height(bottom_bar_, LV_SIZE_CONTENT);
     lv_obj_set_style_radius(bottom_bar_, 0, 0);
     lv_obj_set_style_bg_color(bottom_bar_, lvgl_theme->background_color(), 0);
-    lv_obj_set_style_bg_opa(bottom_bar_, LV_OPA_50, 0);
+    lv_obj_set_style_bg_opa(bottom_bar_, LV_OPA_TRANSP, 0);
     lv_obj_set_style_text_color(bottom_bar_, lvgl_theme->text_color(), 0);
     lv_obj_set_style_pad_all(bottom_bar_, lvgl_theme->spacing(4), 0);
     lv_obj_set_style_border_width(bottom_bar_, 0, 0);
@@ -1107,9 +1117,13 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
 
     if (image == nullptr) {
         esp_timer_stop(preview_timer_);
-        lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
         preview_image_cached_.reset();
+        if (emoji_box_ != nullptr) {
+            lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+            const char* txt = chat_message_label_ ? lv_label_get_text(chat_message_label_) : "";
+            lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, (txt && txt[0] != '\0') ? -82 : 0);
+        }
         if (gif_controller_) {
             gif_controller_->Start();
         }
@@ -1120,18 +1134,24 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
     auto img_dsc = preview_image_cached_->image_dsc();
     lv_image_set_src(preview_image_, img_dsc);
     if (img_dsc->header.w > 0 && img_dsc->header.h > 0) {
-        // zoom factor 0.5
-        lv_image_set_scale(preview_image_, 128 * width_ / img_dsc->header.w);
+        uint32_t max_dim = std::max<uint32_t>(img_dsc->header.w, img_dsc->header.h);
+        uint32_t scale = (160 * 256) / max_dim;
+        if (scale > 512) scale = 512;
+        lv_image_set_scale(preview_image_, scale);
     }
 
-    // Hide emoji_box_
     if (gif_controller_) {
         gif_controller_->Stop();
     }
     lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
+    if (bottom_bar_ != nullptr && !lv_obj_has_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, -14);
+    }
     esp_timer_stop(preview_timer_);
-    ESP_ERROR_CHECK(esp_timer_start_once(preview_timer_, PREVIEW_IMAGE_DURATION_MS * 1000));
+    if (!MusicPlayer::GetInstance().IsPlaying()) {
+        ESP_ERROR_CHECK(esp_timer_start_once(preview_timer_, PREVIEW_IMAGE_DURATION_MS * 1000));
+    }
 }
 
 void LcdDisplay::SetChatMessage(const char* role, const char* content) {
@@ -1141,31 +1161,54 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
     }
     DisplayLockGuard lock(this);
     if (chat_message_label_ == nullptr) {
-        if (setup_ui_called_) {
-            ESP_LOGW(TAG,
-                     "SetChatMessage('%s', '%s') failed: chat_message_label_ is nullptr (SetupUI() "
-                     "was called but label not created)",
-                     role, content);
-        }
         return;
     }
     lv_anim_delete(chat_message_label_, nullptr);
-    lv_label_set_text(chat_message_label_, content);
-    // Show bottom_bar_ only when there is content (and subtitle is not globally hidden)
+    lv_label_set_text(chat_message_label_, content ? content : "");
+
+    bool is_empty = (content == nullptr || content[0] == '\0');
+    bool has_preview = (preview_image_ != nullptr && !lv_obj_has_flag(preview_image_, LV_OBJ_FLAG_HIDDEN));
+    bool is_music = MusicPlayer::GetInstance().IsPlaying() || has_preview ||
+                    (!is_empty && strncmp(content, "♪", 3) == 0);
+    bool is_novel = SdNovelManager::GetInstance().IsAutoReading() ||
+                    (!is_empty && strlen(content) > 150);
+
     if (bottom_bar_ != nullptr) {
-        if (content == nullptr || content[0] == '\0') {
+        if (is_empty) {
             lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
+            if (emoji_box_ != nullptr && !has_preview) {
+                lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, 0);
+            }
         } else if (!hide_subtitle_) {
             lv_obj_remove_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
+            if (is_novel) {
+                // 看小说模式：隐藏表情，多行正文铺开在屏幕中央
+                if (emoji_box_ != nullptr) lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_set_style_max_height(bottom_bar_, height_ - 56, 0);
+                lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_LEFT, 0);
+                lv_obj_align(bottom_bar_, LV_ALIGN_CENTER, 0, 12);
+            } else if (is_music) {
+                // 放歌模式：字幕放底部，上方留给居中歌曲封面或大表情
+                lv_obj_set_style_max_height(bottom_bar_, 72, 0);
+                lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_CENTER, 0);
+                lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, -14);
+                if (emoji_box_ != nullptr && !has_preview) {
+                    lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, -35);
+                }
+            } else {
+                // 常规对话/提醒：表情移到上方，多行字幕放在屏幕正中央
+                lv_obj_set_style_max_height(bottom_bar_, height_ / 2, 0);
+                lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_CENTER, 0);
+                lv_obj_align(bottom_bar_, LV_ALIGN_CENTER, 0, 26);
+                if (emoji_box_ != nullptr && !has_preview) {
+                    lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, -82);
+                }
+            }
         }
     }
-#if CONFIG_USE_MULTILINE_CHAT_MESSAGE
-    // Re-align bottom_bar_ after text change so it stays anchored to the bottom
-    // as its height adapts to the wrapped content.
-    if (bottom_bar_ != nullptr) {
-        lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, 0);
-    }
-#endif
 }
 
 void LcdDisplay::RemoveChatMessage(const char* role, const char* content) {
@@ -1174,22 +1217,30 @@ void LcdDisplay::RemoveChatMessage(const char* role, const char* content) {
         strcmp(lv_label_get_text(chat_message_label_), content) != 0) {
         return;
     }
-    // The classic layout has one text slot and does not distinguish message roles.
     lv_anim_delete(chat_message_label_, nullptr);
     lv_label_set_text(chat_message_label_, "");
     if (bottom_bar_ != nullptr) {
         lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
     }
+    if (emoji_box_ != nullptr &&
+        (preview_image_ == nullptr || lv_obj_has_flag(preview_image_, LV_OBJ_FLAG_HIDDEN))) {
+        lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, 0);
+    }
 }
 
 void LcdDisplay::ClearChatMessages() {
     DisplayLockGuard lock(this);
-    // In non-wechat mode, just clear the chat message label and hide the bar
     if (chat_message_label_ != nullptr) {
         lv_label_set_text(chat_message_label_, "");
     }
     if (bottom_bar_ != nullptr) {
         lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (emoji_box_ != nullptr &&
+        (preview_image_ == nullptr || lv_obj_has_flag(preview_image_, LV_OBJ_FLAG_HIDDEN))) {
+        lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, 0);
     }
 }
 #endif
@@ -1244,25 +1295,33 @@ bool LcdDisplay::SetEmotion(const char* emotion) {
         gif_controller_->Stop();
         gif_controller_.reset();
     }
+    auto apply_emoji_scale = [this](const lv_image_dsc_t* dsc) {
+        if (dsc && dsc->header.w > 0 && dsc->header.w < 88) {
+            uint32_t scale = (88 * 256) / dsc->header.w;
+            if (scale > 768) scale = 768;
+            lv_image_set_scale(emoji_image_, scale);
+        } else {
+            lv_image_set_scale(emoji_image_, 256);
+        }
+        lv_obj_center(emoji_image_);
+    };
+
     bool shown = false;
     if (image->IsGif()) {
-        // Create new GIF controller
         gif_controller_ = std::make_unique<LvglGif>(image->image_dsc());
 
         if (gif_controller_->IsLoaded()) {
-            // Set up frame update callback
             gif_controller_->SetFrameCallback(
                 [this]() { lv_image_set_src(emoji_image_, gif_controller_->image_dsc()); });
 
-            // Set initial frame and start animation
             lv_image_set_src(emoji_image_, gif_controller_->image_dsc());
+            apply_emoji_scale(gif_controller_->image_dsc());
             gif_controller_->Start();
 
             emotion_uses_image_ = true;
             ShowEmotion();
             shown = true;
         } else {
-            // Keep a valid label fallback instead of a freed GIF descriptor.
             ESP_LOGE(TAG, "Failed to load GIF for emotion: %s", emotion);
             gif_controller_.reset();
             emotion_uses_image_ = false;
@@ -1270,6 +1329,7 @@ bool LcdDisplay::SetEmotion(const char* emotion) {
         }
     } else {
         lv_image_set_src(emoji_image_, image->image_dsc());
+        apply_emoji_scale(image->image_dsc());
         emotion_uses_image_ = true;
         ShowEmotion();
         shown = true;

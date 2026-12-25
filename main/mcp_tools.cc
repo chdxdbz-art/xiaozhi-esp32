@@ -485,6 +485,18 @@ void McpServer::AddCommonTools() {
              return AlarmManager::GetInstance().ClearAlarms();
          });
 
+AddTool("self.alarm.set_ringtone",
+            "设置或更换本地闹钟铃声（可选 SD 卡里的 MP3 歌曲，或恢复默认清脆提示音）。\n"
+            "Args:\n"
+            "  `filename`: SD 卡里的歌名或文件名（如 '晴天' 或 '晴天.mp3'）；想恢复默认清脆提示音则传 'default'。",
+            PropertyList({
+                Property("filename", kPropertyTypeString)
+            }),
+            [](const PropertyList& properties) -> ReturnValue {
+                return AlarmManager::GetInstance().SetRingtone(
+                    properties["filename"].value<std::string>());
+            });
+
  AddTool("self.power.set_sleep_schedule",
          "设置每天定时深度睡眠省电时段（休眠期间如有闹钟会自动提前醒来）。\n"
          "Args:\n  `enable`: 是否开启。\n  `start_hour`: 开始小时(0-23)。\n"

@@ -686,23 +686,27 @@ void MusicPlayer::PlayTaskEntry(void* arg) {
 }
 
 void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
-    vTaskDelay(pdMS_TO_TICKS(1500));
-    for (int i = 0; i < 120 && !stop_requested_.load(); ++i) {
-        auto state = Application::GetInstance().GetDeviceState();
-        if (state == kDeviceStateIdle || state == kDeviceStateListening) break;
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-    if (stop_requested_.load()) return;
+    bool is_alarm = (params.is_local && params.title == "alarm.mp3");
 
-    Application::GetInstance().Schedule([]() {
-        auto& app = Application::GetInstance();
-        if (app.GetDeviceState() == kDeviceStateListening) {
-            app.StopListening();
+    if (!is_alarm) {
+        vTaskDelay(pdMS_TO_TICKS(1500));
+        for (int i = 0; i < 120 && !stop_requested_.load(); ++i) {
+            auto state = Application::GetInstance().GetDeviceState();
+            if (state == kDeviceStateIdle || state == kDeviceStateListening) break;
+            vTaskDelay(pdMS_TO_TICKS(100));
         }
-    });
+        if (stop_requested_.load()) return;
 
-    vTaskDelay(pdMS_TO_TICKS(1200));
-    if (stop_requested_.load()) return;
+        Application::GetInstance().Schedule([]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateListening) {
+                app.StopListening();
+            }
+        });
+
+        vTaskDelay(pdMS_TO_TICKS(1200));
+        if (stop_requested_.load()) return;
+    }
 
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
@@ -741,31 +745,35 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
             idx++;
         }
     } else {
-        std::string cover_url;
-        {
-            std::lock_guard<std::mutex> lock(g_cover_mtx);
-            cover_url = g_current_cover_url;
+        if (!is_alarm) {
+            std::string cover_url;
+            {
+                std::lock_guard<std::mutex> lock(g_cover_mtx);
+                cover_url = g_current_cover_url;
+            }
+            ShowSongCoverIfAvailable(cover_url);
+            std::string ui_msg = "♪ 正在播放：" + params.title;
+            Application::GetInstance().Schedule([ui_msg]() {
+                auto display = Board::GetInstance().GetDisplay();
+                if (display) display->SetChatMessage("assistant", ui_msg.c_str());
+            });
         }
-        ShowSongCoverIfAvailable(cover_url);
-        std::string ui_msg = "♪ 正在播放：" + params.title;
-        Application::GetInstance().Schedule([ui_msg]() {
-            auto display = Board::GetInstance().GetDisplay();
-            if (display) display->SetChatMessage("assistant", ui_msg.c_str());
-        });
         StreamAndDecode(params.is_local, params.target, params.title);
     }
 
-    board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    if (!is_alarm) {
+        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
 
-    Application::GetInstance().Schedule([]() {
-        auto display = Board::GetInstance().GetDisplay();
-        if (display) {
+        Application::GetInstance().Schedule([]() {
+            auto display = Board::GetInstance().GetDisplay();
+            if (display) {
 #ifdef HAVE_LVGL
-            display->SetPreviewImage(nullptr);
+                display->SetPreviewImage(nullptr);
 #endif
-            display->SetChatMessage("assistant", "");
-        }
-    });
+                display->SetChatMessage("assistant", "");
+            }
+        });
+    }
 }
 
 void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, const std::string& title) {

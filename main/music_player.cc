@@ -4,12 +4,16 @@
 #include "display.h"
 #include "sd_novel_manager.h"
 #include "settings.h"
+#ifdef HAVE_LVGL
+#include "lvgl_image.h"
+#endif
 
 #include "esp_mp3_dec.h"
 #include <cJSON.h>
 #include <dirent.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -27,9 +31,12 @@ static const char* DEFAULT_MUSIC_API =
 
 namespace {
 
+std::mutex g_cover_mtx;
+std::string g_current_cover_url;
+
 struct PsramRingBuffer {
     uint8_t* data = nullptr;
-    size_t capacity = 512 * 1024;  // 利用 8MB PSRAM 扩大缓冲，彻底消除高码率/D盘卡顿
+    size_t capacity = 512 * 1024;
     size_t head = 0;
     size_t tail = 0;
     size_t size = 0;
@@ -100,6 +107,7 @@ struct PsramRingBuffer {
 struct DownloadTaskArgs {
     PsramRingBuffer* rb;
     std::atomic<bool>* stop_flag;
+    std::atomic<bool>* pause_flag;
     std::atomic<bool>* done_flag;
     bool is_local;
     std::string target;
@@ -113,6 +121,10 @@ void DownloadTaskEntry(void* arg) {
         FILE* fp = fopen(args->target.c_str(), "rb");
         if (fp) {
             while (!args->stop_flag->load()) {
+                if (args->pause_flag->load()) {
+                    vTaskDelay(pdMS_TO_TICKS(50));
+                    continue;
+                }
                 size_t free_sp = args->rb->FreeSpace();
                 if (free_sp < 2048) {
                     vTaskDelay(pdMS_TO_TICKS(10));
@@ -129,13 +141,23 @@ void DownloadTaskEntry(void* arg) {
         auto network = Board::GetInstance().GetNetwork();
         auto http = network ? network->CreateHttp(4) : nullptr;
         if (http) {
-            http->SetTimeout(15000);
+            http->SetTimeout(3000);  // 缩短超时，打断/停歌时秒退不卡主线程
             http->SetHeader("User-Agent", "Mozilla/5.0");
             auto opened = http->Open("GET", args->target);
             if (opened) {
                 auto status = http->GetStatusCode();
                 if (status && (*status == 200 || *status == 206)) {
                     while (!args->stop_flag->load()) {
+                        // 语音插话时暂停网络拉取，把 Wi-Fi 带宽 100% 让给 AI 说话
+                        if (args->pause_flag->load()) {
+                            vTaskDelay(pdMS_TO_TICKS(50));
+                            continue;
+                        }
+                        // 缓冲区已有 192KB 以上余量时适度节流，不占满 Wi-Fi 接收队列
+                        if (args->rb->Available() > 192 * 1024) {
+                            vTaskDelay(pdMS_TO_TICKS(30));
+                            continue;
+                        }
                         size_t free_sp = args->rb->FreeSpace();
                         if (free_sp < 4096) {
                             vTaskDelay(pdMS_TO_TICKS(10));
@@ -146,11 +168,7 @@ void DownloadTaskEntry(void* arg) {
                         if (!ret || *ret <= 0) break;
                         args->rb->Write(tmp.data(), static_cast<size_t>(*ret));
                     }
-                } else {
-                    ESP_LOGE(TAG, "Download task unexpected status: %s", args->target.c_str());
                 }
-            } else {
-                ESP_LOGE(TAG, "Download task failed to open stream: %s", args->target.c_str());
             }
             http->Close();
         }
@@ -186,6 +204,81 @@ bool IsLocalLanUrl(const std::string& url) {
            url.find("://172.") != std::string::npos;
 }
 
+std::string OptimizeCoverUrl(std::string url) {
+    if (url.empty()) return "";
+    if (url.find("music.126.net") != std::string::npos && url.find("param=") == std::string::npos) {
+        url += "?param=160y160";
+    }
+    size_t pos = url.find("T002R300x300");
+    if (pos != std::string::npos) url.replace(pos, 12, "T002R150x150");
+    pos = url.find("T002R500x500");
+    if (pos != std::string::npos) url.replace(pos, 12, "T002R150x150");
+    pos = url.find("T002R800x800");
+    if (pos != std::string::npos) url.replace(pos, 12, "T002R150x150");
+    return url;
+}
+
+void ShowSongCoverIfAvailable(const std::string& cover_url) {
+#ifdef HAVE_LVGL
+    if (cover_url.empty()) return;
+    auto network = Board::GetInstance().GetNetwork();
+    if (!network) return;
+
+    auto http = network->CreateHttp(3);
+    if (!http) return;
+    http->SetTimeout(3000);
+    http->SetHeader("User-Agent", "Mozilla/5.0");
+    if (auto opened = http->Open("GET", cover_url); !opened) {
+        http->Close();
+        return;
+    }
+    auto status = http->GetStatusCode();
+    if (!status || *status != 200) {
+        http->Close();
+        return;
+    }
+
+    size_t content_length = http->GetBodyLength();
+    if (content_length == 0 || content_length > 65536) {
+        http->Close();
+        return;
+    }
+
+    char* raw_buf = static_cast<char*>(heap_caps_malloc(content_length, MALLOC_CAP_8BIT));
+    if (!raw_buf) {
+        http->Close();
+        return;
+    }
+
+    size_t total_read = 0;
+    while (total_read < content_length) {
+        auto ret = http->Read(raw_buf + total_read, content_length - total_read);
+        if (!ret || *ret <= 0) break;
+        total_read += static_cast<size_t>(*ret);
+    }
+    http->Close();
+
+    if (total_read == 0) {
+        heap_caps_free(raw_buf);
+        return;
+    }
+
+    auto image = std::make_unique<LvglAllocatedImage>(raw_buf, total_read);
+    if (!image->IsValid()) {
+        return;
+    }
+    LvglImage* ptr = image.release();
+    Application::GetInstance().Schedule([ptr]() {
+        std::unique_ptr<LvglImage> img(ptr);
+        if (!MusicPlayer::GetInstance().IsPlaying()) return;
+        auto display = Board::GetInstance().GetDisplay();
+        if (display) {
+            display->SetPreviewImage(std::move(img));
+        }
+    });
+#endif
+}
+
 }  // namespace
 
 std::string MusicPlayer::GetApiUrl() {
@@ -203,7 +296,14 @@ void MusicPlayer::SetApiUrl(const std::string& url) {
     }
 }
 
+void MusicPlayer::PauseForVoice() {
+    if (!playing_.load()) return;
+    pause_start_us_.store(esp_timer_get_time());
+    paused_for_voice_.store(true);
+}
+
 void MusicPlayer::Stop() {
+    paused_for_voice_.store(false);
     stop_requested_.store(true);
     for (int i = 0; i < 60 && playing_.load(); ++i) {
         vTaskDelay(pdMS_TO_TICKS(50));
@@ -282,7 +382,6 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
         return (cJSON_IsString(item) && item->valuestring) ? std::string(item->valuestring) : "";
     };
 
-    // 校验 1：元数据判断（时长 <= 45 秒 或 体积 < 1MB）
     auto is_preview_track = [&](cJSON* data) -> bool {
         if (!data) return false;
         std::string t_str = extract_str(data, "time");
@@ -305,9 +404,8 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
         return false;
     };
 
-    // 校验 2：向公网音频直链探测第 1.2MB 字节，防止接口伪报完整时长但实际返回 30 秒试听链接
     auto is_small_audio_file = [&](const std::string& audio_url) -> bool {
-        if (IsLocalLanUrl(audio_url)) return false;  // 局域网电脑 D 盘歌曲直接放行
+        if (IsLocalLanUrl(audio_url)) return false;
         auto probe = network->CreateHttp(4);
         if (!probe) return false;
         probe->SetTimeout(3000);
@@ -320,9 +418,7 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
                 is_small = true;
             } else if (st && *st == 200) {
                 size_t len = probe->GetBodyLength();
-                if (len > 0 && len < 1200000) {
-                    is_small = true;
-                }
+                if (len > 0 && len < 1200000) is_small = true;
             }
         }
         probe->Close();
@@ -331,11 +427,11 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
 
     std::string fallback_url;
     std::string fallback_title;
+    std::string fallback_cover;
 
     for (size_t i = 0; i < api_list.size(); ++i) {
         bool is_lan_api = IsLocalLanUrl(api_list[i]);
         bool has_choose = (api_list[i].find("choose=1") != std::string::npos);
-        // 公网音源默认点歌时自动顺延查前 5 个版本；局域网 D 盘只查 1 次
         int max_attempts = (index <= 1 && has_choose && !is_lan_api) ? 5 : 1;
 
         for (int attempt = 0; attempt < max_attempts; ++attempt) {
@@ -355,17 +451,13 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
                 }
             }
 
-            ESP_LOGI(TAG, "Trying music source [%u/%u] (choose=%d): %s",
-                     static_cast<unsigned>(i + 1), static_cast<unsigned>(api_list.size()),
-                     cur_choose, req_url.c_str());
-
             auto http = network->CreateHttp(4);
             if (!http) break;
             http->SetTimeout(is_lan_api ? 3000 : 6000);
             http->SetHeader("User-Agent", "Mozilla/5.0");
             if (auto opened = http->Open("GET", req_url); !opened) {
                 http->Close();
-                break;  // 连接失败/超时（如电脑未开机），立刻切下一个音源
+                break;
             }
             auto status = http->GetStatusCode();
             if (!status || *status != 200) {
@@ -400,14 +492,18 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
                     candidate_title = api_singer.empty() ? api_title : (api_title + " - " + api_singer);
                 }
 
-                // 若用户未手动指定版本，且元数据或真实体积判定为 30 秒试听版，跳过并继续找完整免费版
+                std::string candidate_cover = extract_str(data, "cover");
+                if (candidate_cover.empty()) candidate_cover = extract_str(data, "pic");
+                if (candidate_cover.empty()) candidate_cover = extract_str(data, "img");
+                if (candidate_cover.empty()) candidate_cover = extract_str(root, "cover");
+                candidate_cover = OptimizeCoverUrl(candidate_cover);
+
                 if (index <= 1 && !is_lan_api &&
                     (is_preview_track(data) || is_small_audio_file(candidate_url))) {
-                    ESP_LOGW(TAG, "Skipping 30s preview track (choose=%d): %s",
-                             cur_choose, candidate_title.c_str());
                     if (fallback_url.empty()) {
                         fallback_url = candidate_url;
                         fallback_title = candidate_title;
+                        fallback_cover = candidate_cover;
                     }
                     cJSON_Delete(root);
                     continue;
@@ -415,6 +511,10 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
 
                 out_url = candidate_url;
                 out_title = candidate_title;
+                {
+                    std::lock_guard<std::mutex> lock(g_cover_mtx);
+                    g_current_cover_url = candidate_cover;
+                }
                 cJSON_Delete(root);
                 return true;
             }
@@ -422,10 +522,13 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
         }
     }
 
-    // 所有音源都只有试听版时，兜底播放第一个可用的试听版
     if (!fallback_url.empty()) {
         out_url = fallback_url;
         out_title = fallback_title;
+        {
+            std::lock_guard<std::mutex> lock(g_cover_mtx);
+            g_current_cover_url = fallback_cover;
+        }
         return true;
     }
 
@@ -449,9 +552,7 @@ std::string MusicPlayer::ManageFavorites(const std::string& action, const std::s
                 return "《" + cur.song + "》已经在你的收藏夹里了。";
             }
         }
-        if (favs.size() >= 20) {
-            favs.erase(favs.begin());
-        }
+        if (favs.size() >= 20) favs.erase(favs.begin());
         favs.push_back(cur);
         SaveFavorites(favs);
         return "已将《" + cur.song + "》加入本地收藏夹（共 " + std::to_string(favs.size()) + " 首）。";
@@ -482,9 +583,10 @@ std::string MusicPlayer::ManageFavorites(const std::string& action, const std::s
         if (favs.empty()) return "你的收藏夹还是空的，听歌时喊我收藏就可以加入。";
         Stop();
         stop_requested_.store(false);
+        paused_for_voice_.store(false);
         playing_.store(true);
         auto* params = new PlayTaskParams{false, true, "", "我的收藏夹"};
-        if (xTaskCreate(PlayTaskEntry, "music_play", 8192, params, 5, &task_handle_) != pdPASS) {
+        if (xTaskCreate(PlayTaskEntry, "music_play", 8192, params, 4, &task_handle_) != pdPASS) {
             delete params;
             playing_.store(false);
             return "启动收藏夹循环播放失败。";
@@ -526,17 +628,21 @@ std::string MusicPlayer::PlayLocal(const std::string& filename) {
     }
     std::string path = "/sdcard/" + filename;
     FILE* test_fp = fopen(path.c_str(), "rb");
-    if (!test_fp) {
-        return "在 SD 卡里找不到文件：" + filename;
-    }
+    if (!test_fp) return "在 SD 卡里找不到文件：" + filename;
     fclose(test_fp);
+
+    {
+        std::lock_guard<std::mutex> lock(g_cover_mtx);
+        g_current_cover_url.clear();
+    }
 
     Stop();
     stop_requested_.store(false);
+    paused_for_voice_.store(false);
     playing_.store(true);
 
     auto* params = new PlayTaskParams{true, false, path, filename};
-    if (xTaskCreate(PlayTaskEntry, "music_play", 8192, params, 5, &task_handle_) != pdPASS) {
+    if (xTaskCreate(PlayTaskEntry, "music_play", 8192, params, 4, &task_handle_) != pdPASS) {
         delete params;
         playing_.store(false);
         return "启动本地播放器失败（内存不足）。";
@@ -558,10 +664,11 @@ std::string MusicPlayer::PlayOnline(const std::string& song_name, const std::str
 
     Stop();
     stop_requested_.store(false);
+    paused_for_voice_.store(false);
     playing_.store(true);
 
     auto* params = new PlayTaskParams{false, false, mp3_url, title};
-    if (xTaskCreate(PlayTaskEntry, "music_play", 8192, params, 5, &task_handle_) != pdPASS) {
+    if (xTaskCreate(PlayTaskEntry, "music_play", 8192, params, 4, &task_handle_) != pdPASS) {
         delete params;
         playing_.store(false);
         return "启动音乐播放任务失败。";
@@ -579,18 +686,14 @@ void MusicPlayer::PlayTaskEntry(void* arg) {
 }
 
 void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
-    // 等待云端回复语音开始并说完，避免语音与音乐撞车
     vTaskDelay(pdMS_TO_TICKS(1500));
     for (int i = 0; i < 120 && !stop_requested_.load(); ++i) {
         auto state = Application::GetInstance().GetDeviceState();
-        if (state == kDeviceStateIdle || state == kDeviceStateListening) {
-            break;
-        }
+        if (state == kDeviceStateIdle || state == kDeviceStateListening) break;
         vTaskDelay(pdMS_TO_TICKS(100));
     }
     if (stop_requested_.load()) return;
 
-    // 规范发送 StopListening（由主线程状态机发包并切回 Idle），防止麦克风把歌声当人声
     Application::GetInstance().Schedule([]() {
         auto& app = Application::GetInstance();
         if (app.GetDeviceState() == kDeviceStateListening) {
@@ -598,7 +701,6 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
         }
     });
 
-    // 延迟 1.2 秒，等 AI 语音尾音与音频播放队列彻底排空后再开播音乐，消除电波杂音
     vTaskDelay(pdMS_TO_TICKS(1200));
     if (stop_requested_.load()) return;
 
@@ -619,22 +721,32 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
                     std::lock_guard<std::mutex> lock(meta_mtx_);
                     current_song_ = f;
                 }
+                std::string cover_url;
+                {
+                    std::lock_guard<std::mutex> lock(g_cover_mtx);
+                    cover_url = g_current_cover_url;
+                }
+                ShowSongCoverIfAvailable(cover_url);
                 std::string ui_msg = "♪ 收藏循环：" + title;
                 Application::GetInstance().Schedule([ui_msg]() {
                     auto display = Board::GetInstance().GetDisplay();
                     if (display) display->SetChatMessage("assistant", ui_msg.c_str());
                 });
                 StreamAndDecode(false, url, title);
-                if (!stop_requested_.load()) {
-                    vTaskDelay(pdMS_TO_TICKS(300));
-                }
+                if (!stop_requested_.load()) vTaskDelay(pdMS_TO_TICKS(300));
             } else {
                 if (++fail_streak >= max_fails) break;
-                vTaskDelay(pdMS_TO_TICKS(1500));  // 遇限流或网络抖动稍等再重试
+                vTaskDelay(pdMS_TO_TICKS(1500));
             }
             idx++;
         }
     } else {
+        std::string cover_url;
+        {
+            std::lock_guard<std::mutex> lock(g_cover_mtx);
+            cover_url = g_current_cover_url;
+        }
+        ShowSongCoverIfAvailable(cover_url);
         std::string ui_msg = "♪ 正在播放：" + params.title;
         Application::GetInstance().Schedule([ui_msg]() {
             auto display = Board::GetInstance().GetDisplay();
@@ -647,7 +759,12 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
 
     Application::GetInstance().Schedule([]() {
         auto display = Board::GetInstance().GetDisplay();
-        if (display) display->SetChatMessage("assistant", "");
+        if (display) {
+#ifdef HAVE_LVGL
+            display->SetPreviewImage(nullptr);
+#endif
+            display->SetChatMessage("assistant", "");
+        }
     });
 }
 
@@ -656,29 +773,25 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
     if (!codec) return;
 
     PsramRingBuffer rb;
-    if (!rb.Init()) {
-        ESP_LOGE(TAG, "Failed to allocate ring buffer");
-        return;
-    }
+    if (!rb.Init()) return;
 
     void* dec_handle = nullptr;
     if (esp_mp3_dec_open(nullptr, 0, &dec_handle) != ESP_AUDIO_ERR_OK || !dec_handle) {
-        ESP_LOGE(TAG, "Failed to open MP3 decoder");
         rb.Free();
         return;
     }
 
     std::atomic<bool> dl_stop{false};
+    std::atomic<bool> dl_pause{false};
     std::atomic<bool> dl_done{false};
-    auto* dl_args = new DownloadTaskArgs{&rb, &dl_stop, &dl_done, is_local, target};
-    if (xTaskCreate(DownloadTaskEntry, "music_dl", 6144, dl_args, 5, nullptr) != pdPASS) {
+    auto* dl_args = new DownloadTaskArgs{&rb, &dl_stop, &dl_pause, &dl_done, is_local, target};
+    if (xTaskCreate(DownloadTaskEntry, "music_dl", 6144, dl_args, 4, nullptr) != pdPASS) {
         delete dl_args;
         esp_mp3_dec_close(dec_handle);
         rb.Free();
         return;
     }
 
-    // 预缓冲 64KB（高码率 MP3 约 1.6~2 秒余量），避免开播即卡顿
     for (int i = 0; i < 500 && !stop_requested_.load(); ++i) {
         if (rb.Available() >= 65536 || rb.IsEof()) break;
         vTaskDelay(pdMS_TO_TICKS(10));
@@ -698,6 +811,40 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
     esp_audio_dec_info_t dec_info = {};
 
     while (!stop_requested_.load()) {
+        // 检测到语音唤醒/AI 插话时：立即暂停播放和下载，让出全部带宽与喇叭；AI 说完回到待机后自动续播
+        auto dev_state = Application::GetInstance().GetDeviceState();
+        if (paused_for_voice_.load() || dev_state != kDeviceStateIdle) {
+            dl_pause.store(true);
+            if (dev_state != kDeviceStateSpeaking) {
+                std::vector<int16_t> silence(512, 0);
+                codec->OutputData(silence);
+            }
+            ESP_LOGI(TAG, "Voice active, pausing music for seamless resume...");
+
+            int idle_streak = 0;
+            while (!stop_requested_.load()) {
+                vTaskDelay(pdMS_TO_TICKS(100));
+                auto st = Application::GetInstance().GetDeviceState();
+                bool grace_over = (esp_timer_get_time() - pause_start_us_.load()) > 1500000;
+                if (st == kDeviceStateIdle && grace_over) {
+                    if (++idle_streak >= 15) break;  // 确认稳定回到待机 1.5 秒再续播
+                } else {
+                    idle_streak = 0;
+                }
+            }
+            paused_for_voice_.store(false);
+            dl_pause.store(false);
+            if (stop_requested_.load()) break;
+
+            codec->EnableOutput(true);
+            std::string ui_msg = "♪ 正在播放：" + title;
+            Application::GetInstance().Schedule([ui_msg]() {
+                auto display = Board::GetInstance().GetDisplay();
+                if (display) display->SetChatMessage("assistant", ui_msg.c_str());
+            });
+            continue;
+        }
+
         bool eof = rb.IsEof();
         if ((need_more_data || buf_len < in_buf.size() / 2) && buf_len < in_buf.size()) {
             size_t got = rb.Read(in_buf.data() + buf_len, in_buf.size() - buf_len);
@@ -705,7 +852,6 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
                 buf_len += got;
                 need_more_data = false;
             } else if (!eof) {
-                // 缓冲见底时短暂等待回血，防止连续碎片化卡顿
                 if (buf_len == 0) {
                     for (int w = 0; w < 100 && !stop_requested_.load() && !rb.IsEof(); ++w) {
                         if (rb.Available() >= 16384) break;
@@ -787,27 +933,21 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
             }
         }
 
-        // 一旦检测到 AI 语音或聆听启动，立刻主动让出 I2S 喇叭通道，绝不和人声打架出电波声
-        auto dev_state = Application::GetInstance().GetDeviceState();
-        if (dev_state == kDeviceStateSpeaking || dev_state == kDeviceStateListening) {
-            ESP_LOGI(TAG, "Voice active (%d), yielding audio output", static_cast<int>(dev_state));
-            stop_requested_.store(true);
-            break;
+        if (paused_for_voice_.load() || Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+            continue;
         }
 
-        if (!codec->output_enabled()) {
-            codec->EnableOutput(true);
-        }
+        if (!codec->output_enabled()) codec->EnableOutput(true);
         codec->OutputData(resampled_pcm);
     }
 
-    // 正常播完时冲刷一段全 0 静音，消除结尾“呲”声杂音
     if (Application::GetInstance().GetDeviceState() != kDeviceStateSpeaking) {
         std::vector<int16_t> silence(1024, 0);
         codec->OutputData(silence);
     }
 
     dl_stop.store(true);
+    dl_pause.store(false);
     while (!dl_done.load()) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }

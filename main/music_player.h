@@ -26,6 +26,7 @@ public:
     std::string PlayLocal(const std::string& filename);
     std::string ListLocalSongs();
     void Stop();
+    void PauseForVoice();
 
     bool IsPlaying() const { return playing_.load(); }
     std::string GetApiUrl();
@@ -37,6 +38,8 @@ private:
 
     std::atomic<bool> playing_{false};
     std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> paused_for_voice_{false};
+    std::atomic<int64_t> pause_start_us_{0};
     TaskHandle_t task_handle_ = nullptr;
 
     std::mutex meta_mtx_;

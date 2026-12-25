@@ -24,6 +24,7 @@ jobs:
           echo 'CONFIG_LCD_ST7789_240X320_NO_IPS=y' >> sdkconfig.defaults
           echo 'CONFIG_USE_MULTILINE_CHAT_MESSAGE=y' >> sdkconfig.defaults
           echo 'CONFIG_FLASH_DEFAULT_ASSETS=y' >> sdkconfig.defaults
+          echo 'CONFIG_LV_USE_TJPGD=y' >> sdkconfig.defaults
           echo 'CONFIG_USE_CUSTOM_WAKE_WORD=y' >> sdkconfig.defaults
           echo 'CONFIG_CUSTOM_WAKE_WORD="xiao you zi"' >> sdkconfig.defaults
           echo 'CONFIG_CUSTOM_WAKE_WORD_DISPLAY="小柚子"' >> sdkconfig.defaults

@@ -953,15 +953,20 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_style_transform_pivot_x(emoji_label_, LV_PCT(50), 0);
     lv_obj_set_style_transform_pivot_y(emoji_label_, LV_PCT(50), 0);
     lv_obj_set_style_transform_scale(emoji_label_, 640, 0);
+    lv_obj_add_flag(emoji_label_, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
 
     emoji_image_ = lv_img_create(emoji_box_);
+    lv_obj_set_size(emoji_image_, 112, 112);
+    lv_image_set_inner_align(emoji_image_, LV_IMAGE_ALIGN_CENTER);
+    lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
     lv_obj_center(emoji_image_);
     lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
 
-    /* Middle layer: preview_image_ - 居中大图（用于显示歌曲封面等） */
+    /* Middle layer: preview_image_ - 居中大图（歌曲封面自适应尺寸） */
     preview_image_ = lv_image_create(screen);
-    lv_obj_set_size(preview_image_, 160, 160);
-    lv_obj_align(preview_image_, LV_ALIGN_CENTER, 0, -25);
+    lv_obj_set_size(preview_image_, 172, 172);
+    lv_image_set_inner_align(preview_image_, LV_IMAGE_ALIGN_CENTER);
+    lv_obj_align(preview_image_, LV_ALIGN_CENTER, 0, -22);
     lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
 
     /* Layer 1: Top bar - for status icons */
@@ -1133,12 +1138,33 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
 
     preview_image_cached_ = std::move(image);
     auto img_dsc = preview_image_cached_->image_dsc();
+
+    bool is_music = MusicPlayer::GetInstance().IsPlaying();
+    bool has_lyrics = is_music && MusicPlayer::GetInstance().HasLyrics();
+    uint32_t target_size = has_lyrics ? 136 : 172;
+    int32_t y_offset = has_lyrics ? -50 : -22;
+
+    lv_obj_set_size(preview_image_, target_size, target_size);
+    lv_image_set_inner_align(preview_image_, LV_IMAGE_ALIGN_CENTER);
+    lv_obj_align(preview_image_, LV_ALIGN_CENTER, 0, y_offset);
     lv_image_set_src(preview_image_, img_dsc);
-    if (img_dsc->header.w > 0 && img_dsc->header.h > 0) {
-        uint32_t max_dim = std::max<uint32_t>(img_dsc->header.w, img_dsc->header.h);
-        uint32_t scale = (160 * 256) / max_dim;
+
+    lv_image_header_t header = {};
+    uint32_t img_w = 0, img_h = 0;
+    if (lv_image_decoder_get_info(img_dsc, &header) == LV_RESULT_OK && header.w > 0 && header.h > 0) {
+        img_w = header.w;
+        img_h = header.h;
+    } else if (img_dsc->header.w > 0 && img_dsc->header.h > 0) {
+        img_w = img_dsc->header.w;
+        img_h = img_dsc->header.h;
+    }
+    if (img_w > 0 && img_h > 0) {
+        uint32_t max_dim = std::max(img_w, img_h);
+        uint32_t scale = (target_size * 256) / max_dim;
         if (scale > 512) scale = 512;
         lv_image_set_scale(preview_image_, scale);
+    } else {
+        lv_image_set_scale(preview_image_, 256);
     }
 
     if (gif_controller_) {
@@ -1147,10 +1173,10 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
     lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
     if (bottom_bar_ != nullptr && !lv_obj_has_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN)) {
-        lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, -14);
+        lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, has_lyrics ? -10 : -12);
     }
     esp_timer_stop(preview_timer_);
-    if (!MusicPlayer::GetInstance().IsPlaying()) {
+    if (!is_music) {
         ESP_ERROR_CHECK(esp_timer_start_once(preview_timer_, PREVIEW_IMAGE_DURATION_MS * 1000));
     }
 }
@@ -1190,13 +1216,14 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
                 lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_LEFT, 0);
                 lv_obj_align(bottom_bar_, LV_ALIGN_CENTER, 0, 12);
             } else if (is_music) {
-                // 放歌模式：字幕放底部，上方留给居中歌曲封面或大表情
-                lv_obj_set_style_max_height(bottom_bar_, 72, 0);
+                // 放歌模式：有歌词留 96px 滚动区；无歌词紧凑占底部，把中间全留给大封面/大表情
+                bool has_lyrics = MusicPlayer::GetInstance().HasLyrics();
+                lv_obj_set_style_max_height(bottom_bar_, has_lyrics ? 96 : 64, 0);
                 lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_CENTER, 0);
-                lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, -14);
+                lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, has_lyrics ? -10 : -12);
                 if (emoji_box_ != nullptr && !has_preview) {
                     lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
-                    lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, -35);
+                    lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, has_lyrics ? -42 : -22);
                 }
             } else {
                 // 常规对话/提醒：表情移到上方，多行字幕放在屏幕正中央
@@ -1297,13 +1324,23 @@ bool LcdDisplay::SetEmotion(const char* emotion) {
         gif_controller_.reset();
     }
     auto apply_emoji_scale = [this](const lv_image_dsc_t* dsc) {
-        if (dsc && dsc->header.w > 0 && dsc->header.w < 88) {
-            uint32_t scale = (88 * 256) / dsc->header.w;
-            if (scale > 768) scale = 768;
-            lv_image_set_scale(emoji_image_, scale);
-        } else {
-            lv_image_set_scale(emoji_image_, 256);
+        lv_image_header_t header = {};
+        uint32_t w = 0;
+        if (dsc) {
+            if (lv_image_decoder_get_info(dsc, &header) == LV_RESULT_OK && header.w > 0) {
+                w = header.w;
+            } else if (dsc->header.w > 0) {
+                w = dsc->header.w;
+            }
         }
+        uint32_t scale = 256;
+        if (w > 0 && w < 96) {
+            scale = (96 * 256) / w;
+            if (scale > 768) scale = 768;
+        } else if (w == 0) {
+            scale = 640; // 兜底放大 2.5 倍，绝不退回小圆点
+        }
+        lv_image_set_scale(emoji_image_, scale);
         lv_obj_center(emoji_image_);
     };
 

@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <cctype>
 
 static const char* TAG = "SdNovel";
 static const char* MOUNT_POINT = "/sdcard";

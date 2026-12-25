@@ -1014,8 +1014,6 @@ void Application::HandleWakeWordDetectedEvent() {
     auto state = GetDeviceState();
     auto wake_word = audio_service_.GetLastWakeWord();
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
-    MusicPlayer::GetInstance().Stop();
-    AlarmManager::GetInstance().StopRinging();
     
     if (state == kDeviceStateIdle) {
         BeginWakeWordInvoke(wake_word);
@@ -1518,6 +1516,10 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
 
 bool Application::CanEnterSleepMode() {
     if (GetDeviceState() != kDeviceStateIdle) {
+        return false;
+    }
+
+    if (MusicPlayer::GetInstance().IsPlaying()) {
         return false;
     }
 

@@ -4,6 +4,7 @@
 #include "board.h"
 #include "display.h"
 #include "music_player.h"
+#include "sd_novel_manager.h"
 #include "settings.h"
 #include "audio_codec.h"
 

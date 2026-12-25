@@ -21,14 +21,14 @@ jobs:
           source /opt/esp/idf/export.sh
           rm -f sdkconfig
           echo 'CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI_LCD=y' >> sdkconfig.defaults
-          echo 'CONFIG_LCD_ST7789_240X320=y' >> sdkconfig.defaults
-          echo 'CONFIG_FATFS_LFN_HEAP=y' >> sdkconfig.defaults
-          echo 'CONFIG_FATFS_API_ENCODING_UTF_8=y' >> sdkconfig.defaults
+          echo 'CONFIG_LCD_ST7789_240X320_NO_IPS=y' >> sdkconfig.defaults
+          echo 'CONFIG_USE_MULTILINE_CHAT_MESSAGE=y' >> sdkconfig.defaults
+          echo 'CONFIG_FLASH_DEFAULT_ASSETS=y' >> sdkconfig.defaults
           echo 'CONFIG_USE_CUSTOM_WAKE_WORD=y' >> sdkconfig.defaults
           echo 'CONFIG_CUSTOM_WAKE_WORD="xiao you zi"' >> sdkconfig.defaults
           echo 'CONFIG_CUSTOM_WAKE_WORD_DISPLAY="小柚子"' >> sdkconfig.defaults
           echo 'CONFIG_SR_MN_CN_MULTINET7_QUANT=y' >> sdkconfig.defaults
-          echo 'CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=22' >> sdkconfig.defaults
+          echo 'CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=40' >> sdkconfig.defaults
           echo 'CONFIG_FATFS_LFN_HEAP=y' >> sdkconfig.defaults
           echo 'CONFIG_FATFS_MAX_LFN=255' >> sdkconfig.defaults
           echo 'CONFIG_FATFS_API_ENCODING_UTF_8=y' >> sdkconfig.defaults

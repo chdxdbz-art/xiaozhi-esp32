@@ -7,6 +7,7 @@
 #include <vector>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <cstdint>
 
 struct FavoriteSong {
     std::string song;

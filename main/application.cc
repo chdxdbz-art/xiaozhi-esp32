@@ -886,9 +886,12 @@ void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT
 void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
 
 void Application::HandleToggleChatEvent() {
-    MusicPlayer::GetInstance().Stop();
-    AlarmManager::GetInstance().StopRinging();
+    if (AlarmManager::GetInstance().IsRinging()) {
+        AlarmManager::GetInstance().StopRinging();
+        return;
+    }
     SdNovelManager::GetInstance().SetAutoRead(false);
+    MusicPlayer::GetInstance().Stop();
     auto state = GetDeviceState();
     
     if (state == kDeviceStateNotifying) {
@@ -1010,10 +1013,16 @@ void Application::HandleWakeWordDetectedEvent() {
         return;
     }
 
-    MusicPlayer::GetInstance().Stop();
-    MusicPlayer::GetInstance().PauseForVoice();
-    AlarmManager::GetInstance().StopRinging();
+    if (AlarmManager::GetInstance().IsRinging()) {
+        AlarmManager::GetInstance().StopRinging();
+        if (GetDeviceState() == kDeviceStateIdle) {
+            audio_service_.EnableWakeWordDetection(true);
+            return;
+        }
+    }
+
     SdNovelManager::GetInstance().SetAutoRead(false);
+    MusicPlayer::GetInstance().PauseForVoice();
     
     auto state = GetDeviceState();
     auto wake_word = audio_service_.GetLastWakeWord();

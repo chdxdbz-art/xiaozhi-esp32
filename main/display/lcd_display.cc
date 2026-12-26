@@ -1136,8 +1136,19 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
         return;
     }
 
+auto img_dsc = image->image_dsc();
+    lv_image_header_t header = {};
+    uint32_t img_w = 0, img_h = 0;
+    if (lv_image_decoder_get_info(img_dsc, &header) == LV_RESULT_OK && header.w > 0 && header.h > 0) {
+        img_w = header.w;
+        img_h = header.h;
+    } else {
+        // 解码器不认识这张图（如 WebP / 渐进式 JPEG），直接放弃显示，保留大表情，不画叉叉
+        return;
+    }
+
     preview_image_cached_ = std::move(image);
-    auto img_dsc = preview_image_cached_->image_dsc();
+    img_dsc = preview_image_cached_->image_dsc();
 
     bool is_music = MusicPlayer::GetInstance().IsPlaying();
     bool has_lyrics = is_music && MusicPlayer::GetInstance().HasLyrics();
@@ -1149,23 +1160,10 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
     lv_obj_align(preview_image_, LV_ALIGN_CENTER, 0, y_offset);
     lv_image_set_src(preview_image_, img_dsc);
 
-    lv_image_header_t header = {};
-    uint32_t img_w = 0, img_h = 0;
-    if (lv_image_decoder_get_info(img_dsc, &header) == LV_RESULT_OK && header.w > 0 && header.h > 0) {
-        img_w = header.w;
-        img_h = header.h;
-    } else if (img_dsc->header.w > 0 && img_dsc->header.h > 0) {
-        img_w = img_dsc->header.w;
-        img_h = img_dsc->header.h;
-    }
-    if (img_w > 0 && img_h > 0) {
-        uint32_t max_dim = std::max(img_w, img_h);
-        uint32_t scale = (target_size * 256) / max_dim;
-        if (scale > 512) scale = 512;
-        lv_image_set_scale(preview_image_, scale);
-    } else {
-        lv_image_set_scale(preview_image_, 256);
-    }
+    uint32_t max_dim = std::max(img_w, img_h);
+    uint32_t scale = (target_size * 256) / max_dim;
+    if (scale > 512) scale = 512;
+    lv_image_set_scale(preview_image_, scale);
 
     if (gif_controller_) {
         gif_controller_->Stop();

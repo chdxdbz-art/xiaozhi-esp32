@@ -778,6 +778,7 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
     if (image == nullptr) {
         esp_timer_stop(preview_timer_);
         lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
+        SetEmojiBounce(emoji_box_, false);
         if (preview_image_cached_) {
             lv_image_set_src(preview_image_, nullptr);
             lv_image_cache_drop(preview_image_cached_->image_dsc());
@@ -1119,6 +1120,29 @@ void LcdDisplay::SetupUI() {
     lv_obj_add_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN);
 }
 
+static void EmojiBounceAnimCb(void* obj, int32_t v) {
+    int32_t offset = (lv_trigo_sin(static_cast<int16_t>(v)) * 10) / 32767;
+    lv_obj_set_style_translate_y(static_cast<lv_obj_t*>(obj), offset, 0);
+}
+
+static void SetEmojiBounce(lv_obj_t* emoji_box, bool enable) {
+    if (!emoji_box) return;
+    if (enable) {
+        if (lv_anim_get(emoji_box, EmojiBounceAnimCb) != nullptr) return;
+        lv_anim_t anim;
+        lv_anim_init(&anim);
+        lv_anim_set_var(&anim, emoji_box);
+        lv_anim_set_values(&anim, 0, 360);
+        lv_anim_set_duration(&anim, 1400);
+        lv_anim_set_repeat_count(&anim, LV_ANIM_REPEAT_INFINITE);
+        lv_anim_set_exec_cb(&anim, EmojiBounceAnimCb);
+        lv_anim_start(&anim);
+    } else {
+        lv_anim_delete(emoji_box, EmojiBounceAnimCb);
+        lv_obj_set_style_translate_y(emoji_box, 0, 0);
+    }
+}
+
 void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
     DisplayLockGuard lock(this);
     if (preview_image_ == nullptr) {
@@ -1181,6 +1205,7 @@ auto img_dsc = image->image_dsc();
     }
     lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
+    SetEmojiBounce(emoji_box_, false);
     if (bottom_bar_ != nullptr && !lv_obj_has_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN)) {
         lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, has_lyrics ? -10 : -12);
     }
@@ -1212,6 +1237,7 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
     if (bottom_bar_ != nullptr) {
         if (is_empty) {
             lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
+            SetEmojiBounce(emoji_box_, false);
             if (emoji_box_ != nullptr && !has_preview) {
                 lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
                 lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, 0);
@@ -1224,6 +1250,7 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
                 lv_obj_set_style_max_height(bottom_bar_, height_ - 56, 0);
                 lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_LEFT, 0);
                 lv_obj_align(bottom_bar_, LV_ALIGN_CENTER, 0, 12);
+                SetEmojiBounce(emoji_box_, false);
             } else if (is_music) {
                 // 放歌模式：有歌词留 96px 滚动区；无歌词紧凑占底部，把中间全留给大封面/大表情
                 bool has_lyrics = MusicPlayer::GetInstance().HasLyrics();
@@ -1234,11 +1261,14 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
                     lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
                     lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, has_lyrics ? -42 : -22);
                 }
+                bool is_music_ui = (!is_empty && strncmp(content, "♪", 3) == 0);
+                SetEmojiBounce(emoji_box_, is_music_ui && !has_preview && !has_lyrics);
             } else {
                 // 常规对话/提醒：表情移到上方，多行字幕放在屏幕正中央
                 lv_obj_set_style_max_height(bottom_bar_, height_ / 2, 0);
                 lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_CENTER, 0);
                 lv_obj_align(bottom_bar_, LV_ALIGN_CENTER, 0, 26);
+                SetEmojiBounce(emoji_box_, false);
                 if (emoji_box_ != nullptr && !has_preview) {
                     lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
                     lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, -82);
@@ -1249,6 +1279,7 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
 }
 
 void LcdDisplay::RemoveChatMessage(const char* role, const char* content) {
+    SetEmojiBounce(emoji_box_, false);
     DisplayLockGuard lock(this);
     if (chat_message_label_ == nullptr || content == nullptr ||
         strcmp(lv_label_get_text(chat_message_label_), content) != 0) {
@@ -1267,6 +1298,7 @@ void LcdDisplay::RemoveChatMessage(const char* role, const char* content) {
 }
 
 void LcdDisplay::ClearChatMessages() {
+    SetEmojiBounce(emoji_box_, false);
     DisplayLockGuard lock(this);
     if (chat_message_label_ != nullptr) {
         lv_label_set_text(chat_message_label_, "");

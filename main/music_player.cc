@@ -975,6 +975,7 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
             }
         });
     }
+}
 
 void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, const std::string& title) {
     auto codec = Board::GetInstance().GetAudioCodec();

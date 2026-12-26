@@ -41,6 +41,7 @@ std::mutex g_meta_mtx;
 std::string g_current_cover_url;
 std::string g_current_lrc_raw;
 std::vector<LyricLine> g_current_lyrics;
+std::atomic<bool> g_current_has_cover{false};
 
 struct PsramRingBuffer {
     uint8_t* data = nullptr;
@@ -354,30 +355,36 @@ std::vector<LyricLine> ParseLrc(const std::string& lrc_text) {
     return lines;
 }
 
-void ShowSongCoverIfAvailable(const std::string& cover_url) {
+bool ShowSongCoverIfAvailable(const std::string& cover_url) {
 #ifdef HAVE_LVGL
-    if (cover_url.empty()) return;
+    if (cover_url.empty()) return false;
+    // 只拉取电脑端或公网 PNG，跳过固件无法解码的网易云/QQ JPG，避免卡顿和报错
+    if (!IsLocalLanUrl(cover_url) &&
+        cover_url.find(".png") == std::string::npos &&
+        cover_url.find(".PNG") == std::string::npos) {
+        return false;
+    }
     auto network = Board::GetInstance().GetNetwork();
-    if (!network) return;
+    if (!network) return false;
 
     auto http = network->CreateHttp(3);
-    if (!http) return;
+    if (!http) return false;
     http->SetTimeout(3000);
     http->SetHeader("User-Agent", "Mozilla/5.0");
     if (auto opened = http->Open("GET", cover_url); !opened) {
         http->Close();
-        return;
+        return false;
     }
     auto status = http->GetStatusCode();
     if (!status || *status != 200) {
         http->Close();
-        return;
+        return false;
     }
 
     size_t content_length = http->GetBodyLength();
     if (content_length == 0 || content_length > 65536) {
         http->Close();
-        return;
+        return false;
     }
 
     char* raw_buf = static_cast<char*>(heap_caps_malloc(content_length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -387,7 +394,7 @@ void ShowSongCoverIfAvailable(const std::string& cover_url) {
     if (!raw_buf) {
         ESP_LOGW(TAG, "Cover alloc failed (%u bytes)", (unsigned)content_length);
         http->Close();
-        return;
+        return false;
     }
 
     size_t total_read = 0;
@@ -400,16 +407,14 @@ void ShowSongCoverIfAvailable(const std::string& cover_url) {
 
     if (total_read == 0) {
         heap_caps_free(raw_buf);
-        return;
+        return false;
     }
 
-    // 校验图片格式：只放行 PNG 和标准基线 JPEG（拦截 WebP、网页报错文本、渐进式 JPEG）
     bool format_ok = false;
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(raw_buf);
     if (total_read >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) {
         format_ok = true; // PNG
     } else if (total_read >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8) {
-        // JPEG：扫描是否包含渐进式标记 0xFF 0xC2 (SOF2)，包含则 ESP32 无法解码
         bool is_progressive = false;
         for (size_t i = 2; i + 1 < total_read; ++i) {
             if (bytes[i] == 0xFF && bytes[i + 1] == 0xC2) {
@@ -421,12 +426,12 @@ void ShowSongCoverIfAvailable(const std::string& cover_url) {
     }
     if (!format_ok) {
         heap_caps_free(raw_buf);
-        return;
+        return false;
     }
-    
+
     auto image = std::make_unique<LvglAllocatedImage>(raw_buf, total_read);
     if (!image->IsValid()) {
-        return;
+        return false;
     }
     LvglImage* ptr = image.release();
     Application::GetInstance().Schedule([ptr]() {
@@ -437,8 +442,10 @@ void ShowSongCoverIfAvailable(const std::string& cover_url) {
             display->SetPreviewImage(std::move(img));
         }
     });
+    return true;
 #else
     (void)cover_url;
+    return false;
 #endif
 }
 
@@ -673,7 +680,8 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
                 if (candidate_lrc.empty()) candidate_lrc = extract_str(root, "lyric");
 
                 if (index <= 1 && !is_lan_api &&
-                    (is_preview_track(data) || is_small_audio_file(candidate_url))) {
+                    (is_preview_track(data) ||
+                     (esp_timer_get_time() < deadline_us && is_small_audio_file(candidate_url)))) {
                     if (fallback_url.empty()) {
                         fallback_url = candidate_url;
                         fallback_title = candidate_title;
@@ -813,6 +821,7 @@ std::string MusicPlayer::PlayLocal(const std::string& filename) {
         g_current_cover_url.clear();
         g_current_lrc_raw.clear();
         g_current_lyrics.clear();
+        g_current_has_cover.store(false);
     }
 
     Stop();
@@ -918,7 +927,8 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
         bool has_lrc = !parsed.empty();
         has_lyrics_.store(has_lrc);
 
-        ShowSongCoverIfAvailable(cover_url);
+        bool has_cover = ShowSongCoverIfAvailable(cover_url);
+        g_current_has_cover.store(has_cover);
         std::string ui_msg = has_lrc ? ("♪ " + title) : ("♪ " + title + "\n（无歌词）");
         Application::GetInstance().Schedule([ui_msg]() {
             auto display = Board::GetInstance().GetDisplay();
@@ -928,26 +938,65 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
 
     if (params.is_fav_loop) {
         auto favs = LoadFavorites();
+        struct CachedTrack {
+            std::string url;
+            std::string title;
+            std::string cover;
+            std::string lrc;
+        };
+        std::vector<CachedTrack> cache(favs.size());
+    
         size_t idx = 0;
         int fail_streak = 0;
         int max_fails = std::max<int>(5, static_cast<int>(favs.size()) * 2);
         while (!stop_requested_.load() && !favs.empty()) {
-            const auto& f = favs[idx % favs.size()];
-            std::string url, title;
-            if (ResolveOnlineUrl(f.song, f.artist, f.index, url, title)) {
-                fail_streak = 0;
+            size_t slot = idx % favs.size();
+            const auto& f = favs[slot];
+            bool have_track = false;
+    
+            if (!cache[slot].url.empty()) {
+                {
+                    std::lock_guard<std::mutex> lock(g_meta_mtx);
+                    g_current_cover_url = cache[slot].cover;
+                    g_current_lrc_raw = cache[slot].lrc;
+                }
+                have_track = true;
+            } else {
+                std::string url, title;
+                if (ResolveOnlineUrl(f.song, f.artist, f.index, url, title)) {
+                    cache[slot].url = url;
+                    cache[slot].title = title;
+                    {
+                        std::lock_guard<std::mutex> lock(g_meta_mtx);
+                        cache[slot].cover = g_current_cover_url;
+                        cache[slot].lrc = g_current_lrc_raw;
+                    }
+                    have_track = true;
+                }
+            }
+    
+            if (have_track) {
                 {
                     std::lock_guard<std::mutex> lock(meta_mtx_);
                     current_song_ = f;
                 }
-                prepare_track_ui(title);
-                StreamAndDecode(false, url, title);
-                if (!stop_requested_.load()) vTaskDelay(pdMS_TO_TICKS(300));
+                prepare_track_ui(cache[slot].title);
+                bool played_ok = StreamAndDecode(false, cache[slot].url, cache[slot].title);
+                if (played_ok) {
+                    fail_streak = 0;
+                    if (!stop_requested_.load()) vTaskDelay(pdMS_TO_TICKS(300));
+                    idx++;
+                } else if (!stop_requested_.load()) {
+                    cache[slot] = {};
+                    if (++fail_streak >= max_fails) break;
+                    vTaskDelay(pdMS_TO_TICKS(1500));
+                    if (favs.size() > 1) idx++;
+                }
             } else {
                 if (++fail_streak >= max_fails) break;
-                vTaskDelay(pdMS_TO_TICKS(1500));
+                vTaskDelay(pdMS_TO_TICKS(2000));
+                idx++;
             }
-            idx++;
         }
     } else {
         if (!is_alarm) {
@@ -971,23 +1020,24 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
 #endif
                 if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
                     display->SetChatMessage("assistant", "");
+                    display->SetEmotion("neutral");
                 }
             }
         });
     }
 }
 
-void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, const std::string& title) {
+bool MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, const std::string& title) {
     auto codec = Board::GetInstance().GetAudioCodec();
-    if (!codec) return;
+    if (!codec) return false;
 
     PsramRingBuffer rb;
-    if (!rb.Init()) return;
+    if (!rb.Init()) return false;
 
     void* dec_handle = nullptr;
     if (esp_mp3_dec_open(nullptr, 0, &dec_handle) != ESP_AUDIO_ERR_OK || !dec_handle) {
         rb.Free();
-        return;
+        return false;
     }
 
     std::atomic<bool> dl_stop{false};
@@ -998,7 +1048,7 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
         delete dl_args;
         esp_mp3_dec_close(dec_handle);
         rb.Free();
-        return;
+        return false;
     }
 
     for (int i = 0; i < 500 && !stop_requested_.load(); ++i) {
@@ -1028,6 +1078,15 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
     bool need_more_data = false;
     esp_audio_dec_info_t dec_info = {};
 
+    static const char* const kMusicEmotions[] = {
+        "happy", "relaxed", "loving", "cool", "winking", "laughing", "silly"
+    };
+    constexpr size_t kMusicEmotionCount = sizeof(kMusicEmotions) / sizeof(kMusicEmotions[0]);
+    size_t cur_emo_idx = 0;
+    int64_t last_emo_switch_us = 0;
+    bool animate_music_emoji = (!g_current_has_cover.load() && lyrics.empty() &&
+                                !AlarmManager::GetInstance().IsRinging());
+        
     while (!stop_requested_.load()) {
         auto dev_state = Application::GetInstance().GetDeviceState();
         if (paused_for_voice_.load() || dev_state != kDeviceStateIdle) {
@@ -1167,6 +1226,20 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
         codec->OutputData(resampled_pcm);
         played_frames += dst_frames;
 
+        if (animate_music_emoji && !Application::GetInstance().IsScreenOff()) {
+            int64_t now_us = esp_timer_get_time();
+            if (last_emo_switch_us == 0 || (now_us - last_emo_switch_us) >= 3500000) {
+                last_emo_switch_us = now_us;
+                const char* emo = kMusicEmotions[cur_emo_idx % kMusicEmotionCount];
+                cur_emo_idx++;
+                Application::GetInstance().Schedule([emo]() {
+                    if (!MusicPlayer::GetInstance().IsPlaying()) return;
+                    auto display = Board::GetInstance().GetDisplay();
+                    if (display) display->SetEmotion(emo);
+                });
+            }
+        }
+        
         if (!lyrics.empty() && !AlarmManager::GetInstance().IsRinging()) {
             uint64_t played_ms = (played_frames * 1000ULL) / static_cast<uint64_t>(dst_rate);
             int cur_idx = last_lrc_idx;
@@ -1198,5 +1271,6 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
 
     esp_mp3_dec_close(dec_handle);
     rb.Free();
+    ESP_LOGI(TAG, "Playback finished: %s", title.c_str());
     ESP_LOGI(TAG, "Playback finished: %s", title.c_str());
 }

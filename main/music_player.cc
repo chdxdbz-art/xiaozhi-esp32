@@ -1272,5 +1272,5 @@ bool MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
     esp_mp3_dec_close(dec_handle);
     rb.Free();
     ESP_LOGI(TAG, "Playback finished: %s", title.c_str());
-    ESP_LOGI(TAG, "Playback finished: %s", title.c_str());
+    return played_frames > 0;
 }

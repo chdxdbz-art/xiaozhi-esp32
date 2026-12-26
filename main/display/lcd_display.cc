@@ -16,6 +16,7 @@
 #include <cstring>
 #include <vector>
 
+#include "application.h"
 #include "board.h"
 #include "music_player.h"
 #include "sd_novel_manager.h"
@@ -79,7 +80,7 @@ LcdDisplay::LcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_
     // Initialize LCD themes
     InitializeLcdThemes();
 
-// Load theme from settings (默认暗色主题，黑底配正色表情最协调)
+    // Load theme from settings (默认暗色主题，黑底配正色表情最协调)
     Settings settings("display", false);
     std::string theme_name = settings.GetString("theme", "dark");
     current_theme_ = LvglThemeManager::GetInstance().GetTheme(theme_name);
@@ -390,6 +391,16 @@ bool LcdDisplay::Lock(int timeout_ms) { return lvgl_port_lock(timeout_ms); }
 void LcdDisplay::Unlock() { lvgl_port_unlock(); }
 
 void LcdDisplay::ShowEmotion() {
+    // 对话期间若正在放歌，暂隐封面并显示表情容器（保留 preview_image_cached_ 缓存，聊完可恢复）
+    if (preview_image_ != nullptr && !lv_obj_has_flag(preview_image_, LV_OBJ_FLAG_HIDDEN) &&
+        MusicPlayer::GetInstance().IsPlaying() &&
+        Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+        lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
+        if (emoji_box_ != nullptr) {
+            lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
     // Message cleanup must restore the selected renderer, not the boot logo.
     if (emoji_label_ != nullptr) {
         if (emotion_uses_image_) {
@@ -775,17 +786,9 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
         return;
     }
 
-void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
-    DisplayLockGuard lock(this);
-    if (content_ == nullptr) {
-        return;
-    }
-
     if (image == nullptr) {
         return;
     }
-
-    auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
 
     auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
     // Create a message bubble for image preview
@@ -943,7 +946,7 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_style_bg_color(container_, lvgl_theme->background_color(), 0);
     lv_obj_set_style_border_color(container_, lvgl_theme->border_color(), 0);
 
-/* Bottom layer: emoji_box_ - 大尺寸居中表情容器 */
+    /* Bottom layer: emoji_box_ - 大尺寸居中表情容器 */
     emoji_box_ = lv_obj_create(screen);
     lv_obj_set_size(emoji_box_, 120, 120);
     lv_obj_set_style_bg_opa(emoji_box_, LV_OPA_TRANSP, 0);
@@ -1174,39 +1177,42 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
         return;
     }
 
-auto img_dsc = image->image_dsc();
+    auto img_dsc = image->image_dsc();
     lv_image_header_t header = {};
     uint32_t img_w = 0, img_h = 0;
     if (lv_image_decoder_get_info(img_dsc, &header) == LV_RESULT_OK && header.w > 0 && header.h > 0) {
         img_w = header.w;
         img_h = header.h;
-        } else {
-            // 解码器不认识这张图：清掉上一首残留的封面，恢复显示大表情
-            lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
-            if (preview_image_cached_) {
-                lv_image_set_src(preview_image_, nullptr);
-                lv_image_cache_drop(preview_image_cached_->image_dsc());
-                preview_image_cached_.reset();
-            }
-            bool is_music = MusicPlayer::GetInstance().IsPlaying();
-            bool has_lyrics = is_music && MusicPlayer::GetInstance().HasLyrics();
-            if (emoji_box_ != nullptr) {
-                lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
-                const char* txt = chat_message_label_ ? lv_label_get_text(chat_message_label_) : "";
-                int32_t emo_y = is_music ? (has_lyrics ? -42 : -22) : ((txt && txt[0] != '\0') ? -82 : 0);
-                lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, emo_y);
-            }
-            if (gif_controller_) {
-                gif_controller_->Start();
-            }
-            SetEmojiBounce(emoji_box_, is_music && !has_lyrics);
-            return;
+    } else {
+        // 解码器不认识这张图：清掉上一首残留封面，恢复显示大表情
+        lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
+        if (preview_image_cached_) {
+            lv_image_set_src(preview_image_, nullptr);
+            lv_image_cache_drop(preview_image_cached_->image_dsc());
+            preview_image_cached_.reset();
         }
+        bool is_music = MusicPlayer::GetInstance().IsPlaying();
+        bool has_lyrics = is_music && MusicPlayer::GetInstance().HasLyrics();
+        bool is_chat_active = (Application::GetInstance().GetDeviceState() != kDeviceStateIdle);
+        if (emoji_box_ != nullptr) {
+            lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+            const char* txt = chat_message_label_ ? lv_label_get_text(chat_message_label_) : "";
+            int32_t emo_y = (!is_chat_active && is_music)
+                                ? (has_lyrics ? -42 : -22)
+                                : ((txt && txt[0] != '\0') ? -82 : 0);
+            lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, emo_y);
+        }
+        if (gif_controller_) {
+            gif_controller_->Start();
+        }
+        SetEmojiBounce(emoji_box_, !is_chat_active && is_music && !has_lyrics);
+        return;
+    }
 
     if (preview_image_cached_) {
-    lv_image_set_src(preview_image_, nullptr);
-    lv_image_cache_drop(preview_image_cached_->image_dsc());
-    preview_image_cached_.reset();
+        lv_image_set_src(preview_image_, nullptr);
+        lv_image_cache_drop(preview_image_cached_->image_dsc());
+        preview_image_cached_.reset();
     }
 
     preview_image_cached_ = std::move(image);
@@ -1227,16 +1233,25 @@ auto img_dsc = image->image_dsc();
     if (scale > 512) scale = 512;
     lv_image_set_scale(preview_image_, scale);
 
+    bool is_chat_active = (Application::GetInstance().GetDeviceState() != kDeviceStateIdle);
+    esp_timer_stop(preview_timer_);
+    if (is_music && is_chat_active) {
+        // 聊天期间仅缓存封面，保持显示表情；聊完恢复播放界面时再显示
+        lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
     if (gif_controller_) {
         gif_controller_->Stop();
     }
-    lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+    if (emoji_box_ != nullptr) {
+        lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+    }
     lv_obj_remove_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
     SetEmojiBounce(emoji_box_, false);
     if (bottom_bar_ != nullptr && !lv_obj_has_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN)) {
         lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, has_lyrics ? -10 : -12);
     }
-    esp_timer_stop(preview_timer_);
     if (!is_music) {
         ESP_ERROR_CHECK(esp_timer_start_once(preview_timer_, PREVIEW_IMAGE_DURATION_MS * 1000));
     }
@@ -1255,9 +1270,20 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
     lv_label_set_text(chat_message_label_, content ? content : "");
 
     bool is_empty = (content == nullptr || content[0] == '\0');
+    bool is_music_playing = MusicPlayer::GetInstance().IsPlaying();
+    bool is_chat_active = (Application::GetInstance().GetDeviceState() != kDeviceStateIdle);
+    bool is_music_msg = (!is_empty && strncmp(content, "♪", 3) == 0);
+
+    // 聊天期间暂时隐藏歌曲封面（保留缓存，聊完自动恢复）
+    if (is_chat_active && is_music_playing && preview_image_ != nullptr) {
+        lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
+        if (emotion_uses_image_ && gif_controller_ && !gif_controller_->IsPlaying()) {
+            gif_controller_->Start();
+        }
+    }
+
     bool has_preview = (preview_image_ != nullptr && !lv_obj_has_flag(preview_image_, LV_OBJ_FLAG_HIDDEN));
-    bool is_music = MusicPlayer::GetInstance().IsPlaying() || has_preview ||
-                    (!is_empty && strncmp(content, "♪", 3) == 0);
+    bool is_music_ui = !is_chat_active && (is_music_playing || has_preview || is_music_msg);
     bool is_novel = SdNovelManager::GetInstance().IsAutoReading() ||
                     (!is_empty && strlen(content) > 150);
 
@@ -1278,9 +1304,22 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
                 lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_LEFT, 0);
                 lv_obj_align(bottom_bar_, LV_ALIGN_CENTER, 0, 12);
                 SetEmojiBounce(emoji_box_, false);
-            } else if (is_music) {
+            } else if (is_music_ui) {
                 // 放歌模式：有歌词留 96px 滚动区；无歌词紧凑占底部，把中间全留给大封面/大表情
                 bool has_lyrics = MusicPlayer::GetInstance().HasLyrics();
+                // 聊完恢复播放界面时，若当前歌有缓存封面则立刻重新显示
+                if (is_music_msg && preview_image_ != nullptr && preview_image_cached_ != nullptr) {
+                    lv_obj_align(preview_image_, LV_ALIGN_CENTER, 0, has_lyrics ? -50 : -22);
+                    lv_obj_remove_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
+                    if (gif_controller_) {
+                        gif_controller_->Stop();
+                    }
+                    if (emoji_box_ != nullptr) {
+                        lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+                    }
+                    SetEmojiBounce(emoji_box_, false);
+                    has_preview = true;
+                }
                 lv_obj_set_style_max_height(bottom_bar_, has_lyrics ? 96 : 64, 0);
                 lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_CENTER, 0);
                 lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, has_lyrics ? -10 : -12);
@@ -1288,8 +1327,7 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
                     lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
                     lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, has_lyrics ? -42 : -22);
                 }
-                bool is_music_ui = (!is_empty && strncmp(content, "♪", 3) == 0);
-                SetEmojiBounce(emoji_box_, is_music_ui && !has_preview && !has_lyrics);
+                SetEmojiBounce(emoji_box_, is_music_msg && !has_preview && !has_lyrics);
             } else {
                 // 常规对话/提醒：表情移到上方，多行字幕放在屏幕正中央
                 lv_obj_set_style_max_height(bottom_bar_, height_ / 2, 0);

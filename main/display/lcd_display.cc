@@ -106,8 +106,8 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
                              int width, int height, int offset_x, int offset_y, bool mirror_x,
                              bool mirror_y, bool swap_xy)
     : LcdDisplay(panel_io, panel, width, height) {
-    // draw white
-    std::vector<uint16_t> buffer(width_, 0xFFFF);
+    // draw black
+    std::vector<uint16_t> buffer(width_, 0x0000);
     for (int y = 0; y < height_; y++) {
         esp_lcd_panel_draw_bitmap(panel_, 0, y, width_, y + 1, buffer.data());
     }
@@ -776,8 +776,13 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
     }
 
     if (image == nullptr) {
-        return;
-    }
+        esp_timer_stop(preview_timer_);
+        lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
+        if (preview_image_cached_) {
+            lv_image_set_src(preview_image_, nullptr);
+            lv_image_cache_drop(preview_image_cached_->image_dsc());
+            preview_image_cached_.reset();
+        }
 
     auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
     // Create a message bubble for image preview
@@ -1145,6 +1150,12 @@ auto img_dsc = image->image_dsc();
     } else {
         // 解码器不认识这张图（如 WebP / 渐进式 JPEG），直接放弃显示，保留大表情，不画叉叉
         return;
+    }
+
+    if (preview_image_cached_) {
+    lv_image_set_src(preview_image_, nullptr);
+    lv_image_cache_drop(preview_image_cached_->image_dsc());
+    preview_image_cached_.reset();
     }
 
     preview_image_cached_ = std::move(image);

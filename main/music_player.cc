@@ -149,7 +149,7 @@ void DownloadTaskEntry(void* arg) {
         auto network = Board::GetInstance().GetNetwork();
         auto http = network ? network->CreateHttp(4) : nullptr;
         if (http) {
-            http->SetTimeout(3000);
+            http->SetTimeout(15000);
             http->SetHeader("User-Agent", "Mozilla/5.0");
             auto opened = http->Open("GET", args->target);
             if (opened) {
@@ -160,7 +160,7 @@ void DownloadTaskEntry(void* arg) {
                             vTaskDelay(pdMS_TO_TICKS(50));
                             continue;
                         }
-                        if (args->rb->Available() > 192 * 1024) {
+                        if (args->rb->Available() > 448 * 1024) {
                             vTaskDelay(pdMS_TO_TICKS(30));
                             continue;
                         }
@@ -335,8 +335,12 @@ void ShowSongCoverIfAvailable(const std::string& cover_url) {
         return;
     }
 
-    char* raw_buf = static_cast<char*>(heap_caps_malloc(content_length, MALLOC_CAP_8BIT));
+    char* raw_buf = static_cast<char*>(heap_caps_malloc(content_length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!raw_buf) {
+        raw_buf = static_cast<char*>(heap_caps_malloc(content_length, MALLOC_CAP_8BIT));
+    }
+    if (!raw_buf) {
+        ESP_LOGW(TAG, "Cover alloc failed (%u bytes)", (unsigned)content_length);
         http->Close();
         return;
     }
@@ -820,22 +824,33 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
     bool is_alarm = (params.is_local && AlarmManager::GetInstance().IsRinging());
 
     if (!is_alarm) {
-        vTaskDelay(pdMS_TO_TICKS(1500));
-        for (int i = 0; i < 120 && !stop_requested_.load(); ++i) {
-            auto state = Application::GetInstance().GetDeviceState();
-            if (state == kDeviceStateIdle || state == kDeviceStateListening) break;
-            vTaskDelay(pdMS_TO_TICKS(100));
+        // 1. 等待云端开始播报简短确认语（最多等 3.5 秒）
+        bool saw_speaking = false;
+        for (int i = 0; i < 70 && !stop_requested_.load(); ++i) {
+            auto st = Application::GetInstance().GetDeviceState();
+            if (st == kDeviceStateSpeaking) {
+                saw_speaking = true;
+                break;
+            }
+            if (st == kDeviceStateIdle && i > 10) break;
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        // 2. 等待确认语说完
+        if (saw_speaking) {
+            for (int i = 0; i < 150 && !stop_requested_.load(); ++i) {
+                if (Application::GetInstance().GetDeviceState() != kDeviceStateSpeaking) break;
+                vTaskDelay(pdMS_TO_TICKS(100));
+            }
+            vTaskDelay(pdMS_TO_TICKS(600)); // 等尾音播完
         }
         if (stop_requested_.load()) return;
 
-        Application::GetInstance().Schedule([]() {
-            auto& app = Application::GetInstance();
-            if (app.GetDeviceState() == kDeviceStateListening) {
-                app.StopListening();
-            }
-        });
-
-        vTaskDelay(pdMS_TO_TICKS(1200));
+        // 3. 彻底挂断云端音频通道（不停止音乐），杜绝中途插话
+        Application::GetInstance().CloseAudioChannel();
+        for (int i = 0; i < 30 && !stop_requested_.load(); ++i) {
+            if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) break;
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
         if (stop_requested_.load()) return;
     }
 
@@ -950,6 +965,7 @@ void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
     uint64_t played_frames = 0;
     int last_lrc_idx = -1;
 
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
     codec->EnableOutput(true);
     const int dst_rate = codec->output_sample_rate() > 0 ? codec->output_sample_rate() : 24000;
     const int dst_ch = codec->output_channels() > 0 ? codec->output_channels() : 1;

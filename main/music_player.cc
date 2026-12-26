@@ -27,8 +27,8 @@
 
 static const char* TAG = "MusicPlayer";
 static const char* DEFAULT_MUSIC_API =
-    "https://api.vkeys.cn/v2/music/netease?word=%s&choose=1&quality=4\n"
-    "https://api.vkeys.cn/v2/music/tencent?word=%s&choose=1&quality=4";
+    "https://api.vkeys.cn/v2/music/netease?word=%s&choose=1&quality=2\n"
+    "https://api.vkeys.cn/v2/music/tencent?word=%s&choose=1&quality=2";
 
 namespace {
 
@@ -149,6 +149,8 @@ void DownloadTaskEntry(void* arg) {
     } else {
         auto network = Board::GetInstance().GetNetwork();
         uint64_t downloaded_bytes = 0;
+        uint64_t total_size = 0;
+        int retry_count = 0;
         bool stream_eof = false;
 
         while (!args->stop_flag->load() && !stream_eof && network) {
@@ -171,6 +173,10 @@ void DownloadTaskEntry(void* arg) {
 
             if (auto opened = http->Open("GET", args->target); !opened) {
                 http->Close();
+                if (++retry_count <= 3 && downloaded_bytes > 0) {
+                    vTaskDelay(pdMS_TO_TICKS(400));
+                    continue;
+                }
                 break;
             }
 
@@ -180,13 +186,21 @@ void DownloadTaskEntry(void* arg) {
                 break;
             }
 
+            size_t body_len = http->GetBodyLength();
+            if (*status == 200 && body_len > 0 && total_size == 0) {
+                total_size = body_len;
+            } else if (*status == 206 && body_len > 0 && total_size == 0) {
+                total_size = downloaded_bytes + body_len;
+            }
+
             uint64_t skip_bytes = (*status == 200 && downloaded_bytes > 0) ? downloaded_bytes : 0;
             bool paused_mid_stream = false;
+            bool need_retry = false;
 
             while (!args->stop_flag->load()) {
                 if (args->pause_flag->load()) {
                     paused_mid_stream = true;
-                    break; // 语音打断时立刻断开 TCP，避免挤占云端语音 UDP 缓存
+                    break;
                 }
                 if (args->rb->Available() > 448 * 1024) {
                     vTaskDelay(pdMS_TO_TICKS(30));
@@ -200,9 +214,15 @@ void DownloadTaskEntry(void* arg) {
                 size_t to_read = std::min(tmp.size(), free_sp);
                 auto ret = http->Read(reinterpret_cast<char*>(tmp.data()), to_read);
                 if (!ret || *ret <= 0) {
-                    stream_eof = true;
+                    // 歌曲还没下完就断流时，自动触发断点重连（最多重试 3 次）
+                    if (total_size > 0 && downloaded_bytes < total_size && retry_count < 3) {
+                        need_retry = true;
+                    } else {
+                        stream_eof = true;
+                    }
                     break;
                 }
+                retry_count = 0;
                 size_t got = static_cast<size_t>(*ret);
                 if (skip_bytes > 0) {
                     if (skip_bytes >= got) {
@@ -220,9 +240,16 @@ void DownloadTaskEntry(void* arg) {
                 }
             }
             http->Close();
-            if (!paused_mid_stream) {
-                break;
+            if (paused_mid_stream) {
+                retry_count = 0;
+                continue;
             }
+            if (need_retry) {
+                retry_count++;
+                vTaskDelay(pdMS_TO_TICKS(300));
+                continue;
+            }
+            break;
         }
     }
 
@@ -600,13 +627,13 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
     std::string fallback_title;
     std::string fallback_cover;
     std::string fallback_lrc;
-    int64_t deadline_us = esp_timer_get_time() + 7000000; // 最多搜 7 秒，绝不卡死云端
+    int64_t deadline_us = esp_timer_get_time() + 9500000; // 最多搜 7 秒，绝不卡死云端
 
     for (size_t i = 0; i < api_list.size(); ++i) {
         if (esp_timer_get_time() > deadline_us) break;
         bool is_lan_api = IsLocalLanUrl(api_list[i]);
         bool has_choose = (api_list[i].find("choose=1") != std::string::npos);
-        int max_attempts = (index <= 1 && has_choose && !is_lan_api) ? 2 : 1;
+        int max_attempts = 1;
 
         for (int attempt = 0; attempt < max_attempts; ++attempt) {
             if (esp_timer_get_time() > deadline_us) break;
@@ -628,7 +655,7 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
 
             auto http = network->CreateHttp(4);
             if (!http) break;
-            http->SetTimeout(is_lan_api ? 2000 : 2500);
+            http->SetTimeout(is_lan_api ? 500 : 3500);
             http->SetHeader("User-Agent", "Mozilla/5.0");
             if (auto opened = http->Open("GET", req_url); !opened) {
                 http->Close();
@@ -657,6 +684,11 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
             if (candidate_url.empty()) candidate_url = extract_str(root, "audio_url");
 
             if (!candidate_url.empty()) {
+                if (candidate_url.find(".m4a") != std::string::npos ||
+                candidate_url.find(".flac") != std::string::npos) {
+                cJSON_Delete(root);
+                continue;
+            }
                 std::string candidate_title = song_name;
                 std::string api_title = extract_str(data, "song");
                 if (api_title.empty()) api_title = extract_str(data, "name");

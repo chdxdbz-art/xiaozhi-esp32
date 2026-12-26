@@ -630,10 +630,14 @@ void Application::InitializeProtocol() {
     protocol_->OnAudioChannelClosed([this, &board]() {
         CancelTts();
         SdNovelManager::GetInstance().SetAutoRead(false);
-        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        if (!MusicPlayer::GetInstance().IsPlaying()) {
+            board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        }
         Schedule([this]() {
-            auto display = Board::GetInstance().GetDisplay();
-            display->SetChatMessage("system", "");
+            if (!MusicPlayer::GetInstance().IsPlaying()) {
+                auto display = Board::GetInstance().GetDisplay();
+                display->SetChatMessage("system", "");
+            }
             SetDeviceState(kDeviceStateIdle);
         });
     });
@@ -885,6 +889,16 @@ void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT
 
 void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
 
+void Application::CloseAudioChannel() {
+    Schedule([this]() {
+        if (protocol_ && protocol_->IsAudioChannelOpened()) {
+            protocol_->CloseAudioChannel();
+        } else if (GetDeviceState() == kDeviceStateListening) {
+            SetDeviceState(kDeviceStateIdle);
+        }
+    });
+}
+
 void Application::HandleToggleChatEvent() {
     if (AlarmManager::GetInstance().IsRinging()) {
         AlarmManager::GetInstance().StopRinging();
@@ -1132,14 +1146,12 @@ void Application::HandleStateChangedEvent() {
     switch (new_state) {
         case kDeviceStateUnknown:
         case kDeviceStateIdle:
-            // Keep a just-raised network error visible. SetDeviceState(idle)
-            // queues STATE_CHANGED after Alert(), and the idle handler would
-            // otherwise wipe the status, emotion, and chat message.
             if (last_error_message_.empty()) {
                 display->SetStatus(Lang::Strings::STANDBY);
-                display->ClearChatMessages();  // Clear messages first
-                display->SetEmotion(
-                    "neutral");  // Then set emotion (wechat mode checks child count)
+                if (!MusicPlayer::GetInstance().IsPlaying()) {
+                    display->ClearChatMessages();
+                    display->SetEmotion("neutral");
+                }
             }
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(true);

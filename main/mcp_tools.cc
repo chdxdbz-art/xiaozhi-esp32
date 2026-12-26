@@ -268,13 +268,34 @@ void McpServer::AddCommonTools() {
 
     auto backlight = board.GetBacklight();
     if (backlight) {
-        AddTool("self.screen.set_brightness", "Set the brightness of the screen.",
+        AddTool("self.screen.set_brightness",
+                "设置屏幕亮度或开关屏幕（传 0 表示息屏/关掉屏幕，传 1-100 为正常亮度；"
+                "当用户说关掉屏幕、息屏、熄屏听书时传 0；说打开屏幕、亮屏时传 75）。",
                 PropertyList({Property("brightness", kPropertyTypeInteger, 0, 100)}),
                 [backlight](const PropertyList& properties) -> ReturnValue {
                     uint8_t brightness =
                         static_cast<uint8_t>(properties["brightness"].value<int>());
-                    backlight->SetBrightness(brightness, true);
+                    if (brightness == 0) {
+                        Application::GetInstance().Schedule([]() {
+                            Application::GetInstance().SetScreenOff(true);
+                        });
+                    } else {
+                        backlight->SetBrightness(brightness, true);
+                        Application::GetInstance().Schedule([]() {
+                            Application::GetInstance().WakeScreen();
+                        });
+                    }
                     return true;
+                });
+
+        AddTool("self.screen.set_timeout",
+                "设置无操作自动息屏的时间（分钟），断电重启也会记住。\n"
+                "Args:\n"
+                "  `minutes`: 多少分钟无操作后自动息屏（1-1440）；传 0 表示关闭自动息屏、屏幕常亮。",
+                PropertyList({Property("minutes", kPropertyTypeInteger, 0, 1440)}),
+                [](const PropertyList& properties) -> ReturnValue {
+                    int minutes = properties["minutes"].value<int>();
+                    return Application::GetInstance().SetScreenTimeout(minutes);
                 });
     }
 

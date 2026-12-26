@@ -775,15 +775,17 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
         return;
     }
 
+void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
+    DisplayLockGuard lock(this);
+    if (content_ == nullptr) {
+        return;
+    }
+
     if (image == nullptr) {
-        esp_timer_stop(preview_timer_);
-        lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
-        SetEmojiBounce(emoji_box_, false);
-        if (preview_image_cached_) {
-            lv_image_set_src(preview_image_, nullptr);
-            lv_image_cache_drop(preview_image_cached_->image_dsc());
-            preview_image_cached_.reset();
-        }
+        return;
+    }
+
+    auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
 
     auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
     // Create a message bubble for image preview
@@ -1138,8 +1140,10 @@ static void SetEmojiBounce(lv_obj_t* emoji_box, bool enable) {
         lv_anim_set_exec_cb(&anim, EmojiBounceAnimCb);
         lv_anim_start(&anim);
     } else {
-        lv_anim_delete(emoji_box, EmojiBounceAnimCb);
-        lv_obj_set_style_translate_y(emoji_box, 0, 0);
+        // 仅当确实存在弹跳动画时才重置偏移，避免多余重绘
+        if (lv_anim_delete(emoji_box, EmojiBounceAnimCb)) {
+            lv_obj_set_style_translate_y(emoji_box, 0, 0);
+        }
     }
 }
 
@@ -1153,7 +1157,12 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
     if (image == nullptr) {
         esp_timer_stop(preview_timer_);
         lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
-        preview_image_cached_.reset();
+        SetEmojiBounce(emoji_box_, false);
+        if (preview_image_cached_) {
+            lv_image_set_src(preview_image_, nullptr);
+            lv_image_cache_drop(preview_image_cached_->image_dsc());
+            preview_image_cached_.reset();
+        }
         if (emoji_box_ != nullptr) {
             lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
             const char* txt = chat_message_label_ ? lv_label_get_text(chat_message_label_) : "";
@@ -1279,8 +1288,8 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
 }
 
 void LcdDisplay::RemoveChatMessage(const char* role, const char* content) {
-    SetEmojiBounce(emoji_box_, false);
     DisplayLockGuard lock(this);
+    SetEmojiBounce(emoji_box_, false);
     if (chat_message_label_ == nullptr || content == nullptr ||
         strcmp(lv_label_get_text(chat_message_label_), content) != 0) {
         return;
@@ -1298,8 +1307,8 @@ void LcdDisplay::RemoveChatMessage(const char* role, const char* content) {
 }
 
 void LcdDisplay::ClearChatMessages() {
-    SetEmojiBounce(emoji_box_, false);
     DisplayLockGuard lock(this);
+    SetEmojiBounce(emoji_box_, false);
     if (chat_message_label_ != nullptr) {
         lv_label_set_text(chat_message_label_, "");
     }

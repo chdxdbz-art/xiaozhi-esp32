@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cctype>
+#include <dirent.h>
 
 static const char* TAG = "AlarmManager";
 

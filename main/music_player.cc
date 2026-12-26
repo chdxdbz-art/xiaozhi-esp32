@@ -147,36 +147,81 @@ void DownloadTaskEntry(void* arg) {
         }
     } else {
         auto network = Board::GetInstance().GetNetwork();
-        auto http = network ? network->CreateHttp(4) : nullptr;
-        if (http) {
+        uint64_t downloaded_bytes = 0;
+        bool stream_eof = false;
+
+        while (!args->stop_flag->load() && !stream_eof && network) {
+            if (args->pause_flag->load()) {
+                vTaskDelay(pdMS_TO_TICKS(50));
+                continue;
+            }
+            if (args->rb->Available() > 448 * 1024) {
+                vTaskDelay(pdMS_TO_TICKS(30));
+                continue;
+            }
+
+            auto http = network->CreateHttp(4);
+            if (!http) break;
             http->SetTimeout(15000);
             http->SetHeader("User-Agent", "Mozilla/5.0");
-            auto opened = http->Open("GET", args->target);
-            if (opened) {
-                auto status = http->GetStatusCode();
-                if (status && (*status == 200 || *status == 206)) {
-                    while (!args->stop_flag->load()) {
-                        if (args->pause_flag->load()) {
-                            vTaskDelay(pdMS_TO_TICKS(50));
-                            continue;
-                        }
-                        if (args->rb->Available() > 448 * 1024) {
-                            vTaskDelay(pdMS_TO_TICKS(30));
-                            continue;
-                        }
-                        size_t free_sp = args->rb->FreeSpace();
-                        if (free_sp < 4096) {
-                            vTaskDelay(pdMS_TO_TICKS(10));
-                            continue;
-                        }
-                        size_t to_read = std::min(tmp.size(), free_sp);
-                        auto ret = http->Read(reinterpret_cast<char*>(tmp.data()), to_read);
-                        if (!ret || *ret <= 0) break;
-                        args->rb->Write(tmp.data(), static_cast<size_t>(*ret));
+            if (downloaded_bytes > 0) {
+                http->SetHeader("Range", "bytes=" + std::to_string(downloaded_bytes) + "-");
+            }
+
+            if (auto opened = http->Open("GET", args->target); !opened) {
+                http->Close();
+                break;
+            }
+
+            auto status = http->GetStatusCode();
+            if (!status || (*status != 200 && *status != 206)) {
+                http->Close();
+                break;
+            }
+
+            uint64_t skip_bytes = (*status == 200 && downloaded_bytes > 0) ? downloaded_bytes : 0;
+            bool paused_mid_stream = false;
+
+            while (!args->stop_flag->load()) {
+                if (args->pause_flag->load()) {
+                    paused_mid_stream = true;
+                    break; // 语音打断时立刻断开 TCP，避免挤占云端语音 UDP 缓存
+                }
+                if (args->rb->Available() > 448 * 1024) {
+                    vTaskDelay(pdMS_TO_TICKS(30));
+                    continue;
+                }
+                size_t free_sp = args->rb->FreeSpace();
+                if (free_sp < 4096) {
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                    continue;
+                }
+                size_t to_read = std::min(tmp.size(), free_sp);
+                auto ret = http->Read(reinterpret_cast<char*>(tmp.data()), to_read);
+                if (!ret || *ret <= 0) {
+                    stream_eof = true;
+                    break;
+                }
+                size_t got = static_cast<size_t>(*ret);
+                if (skip_bytes > 0) {
+                    if (skip_bytes >= got) {
+                        skip_bytes -= got;
+                        continue;
+                    } else {
+                        size_t offset = static_cast<size_t>(skip_bytes);
+                        skip_bytes = 0;
+                        args->rb->Write(tmp.data() + offset, got - offset);
+                        downloaded_bytes += (got - offset);
                     }
+                } else {
+                    args->rb->Write(tmp.data(), got);
+                    downloaded_bytes += got;
                 }
             }
             http->Close();
+            if (!paused_mid_stream) {
+                break;
+            }
         }
     }
 
@@ -914,7 +959,9 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
     has_lyrics_.store(false);
 
     if (!is_alarm) {
-        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+            board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        }
 
         Application::GetInstance().Schedule([]() {
             auto display = Board::GetInstance().GetDisplay();
@@ -922,11 +969,12 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
 #ifdef HAVE_LVGL
                 display->SetPreviewImage(nullptr);
 #endif
-                display->SetChatMessage("assistant", "");
+                if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+                    display->SetChatMessage("assistant", "");
+                }
             }
         });
     }
-}
 
 void MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, const std::string& title) {
     auto codec = Board::GetInstance().GetAudioCodec();

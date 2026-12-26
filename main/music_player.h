@@ -57,7 +57,7 @@ private:
 
     static void PlayTaskEntry(void* arg);
     void RunPlayback(const PlayTaskParams& params);
-    void StreamAndDecode(bool is_local, const std::string& target, const std::string& title);
+    bool StreamAndDecode(bool is_local, const std::string& target, const std::string& title);
 
     bool ResolveOnlineUrl(const std::string& song_name, const std::string& artist, int index,
                           std::string& out_url, std::string& out_title);

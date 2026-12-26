@@ -1154,10 +1154,19 @@ bool MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
                 } else {
                     ui_msg = "♪ " + title;
                 }
-                Application::GetInstance().Schedule([ui_msg]() {
+                uint32_t cur_epoch = g_track_epoch.load();
+                Application::GetInstance().Schedule([ui_msg, cur_epoch]() {
+                    if (!MusicPlayer::GetInstance().IsPlaying() ||
+                        g_track_epoch.load() != cur_epoch ||
+                        Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+                        return;
+                    }
                     auto display = Board::GetInstance().GetDisplay();
                     if (display) display->SetChatMessage("assistant", ui_msg.c_str());
                 });
+            }
+            if (animate_music_emoji) {
+                last_emo_switch_us = 0; // 恢复放歌时立刻切回活泼表情，不用等满 3.5 秒
             }
             continue;
         }

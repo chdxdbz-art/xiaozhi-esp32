@@ -523,7 +523,7 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
         if (IsLocalLanUrl(audio_url)) return false;
         auto probe = network->CreateHttp(4);
         if (!probe) return false;
-        probe->SetTimeout(3000);
+        probe->SetTimeout(1500);
         probe->SetHeader("User-Agent", "Mozilla/5.0");
         probe->SetHeader("Range", "bytes=1200000-1200003");
         bool is_small = false;
@@ -544,13 +544,16 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
     std::string fallback_title;
     std::string fallback_cover;
     std::string fallback_lrc;
+    int64_t deadline_us = esp_timer_get_time() + 7000000; // 最多搜 7 秒，绝不卡死云端
 
     for (size_t i = 0; i < api_list.size(); ++i) {
+        if (esp_timer_get_time() > deadline_us) break;
         bool is_lan_api = IsLocalLanUrl(api_list[i]);
         bool has_choose = (api_list[i].find("choose=1") != std::string::npos);
-        int max_attempts = (index <= 1 && has_choose && !is_lan_api) ? 5 : 1;
+        int max_attempts = (index <= 1 && has_choose && !is_lan_api) ? 2 : 1;
 
         for (int attempt = 0; attempt < max_attempts; ++attempt) {
+            if (esp_timer_get_time() > deadline_us) break;
             int cur_choose = (index > 1) ? index : (1 + attempt);
             std::string req_url = api_list[i];
 
@@ -569,7 +572,7 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
 
             auto http = network->CreateHttp(4);
             if (!http) break;
-            http->SetTimeout(is_lan_api ? 3000 : 6000);
+            http->SetTimeout(is_lan_api ? 2000 : 2500);
             http->SetHeader("User-Agent", "Mozilla/5.0");
             if (auto opened = http->Open("GET", req_url); !opened) {
                 http->Close();

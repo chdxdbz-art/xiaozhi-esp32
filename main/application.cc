@@ -73,6 +73,13 @@ void Application::Initialize() {
     // Setup the display
     auto display = board.GetDisplay();
     display->SetupUI();
+    {
+        Settings display_settings("display", false);
+        screen_timeout_min_ = display_settings.GetInt("scr_timeout", 20);
+        if (screen_timeout_min_ < 0 || screen_timeout_min_ > 1440) {
+            screen_timeout_min_ = 20;
+        }
+    }
     // Print board name/version info
     display->SetChatMessage("system", SystemInfo::GetUserAgent().c_str());
 
@@ -302,6 +309,20 @@ void Application::Run() {
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
             AlarmManager::GetInstance().OnClockTick();
+            if (AlarmManager::GetInstance().IsRinging()) {
+                WakeScreen();
+            } else if (GetDeviceState() != kDeviceStateIdle ||
+                       SdNovelManager::GetInstance().IsAutoReading()) {
+                // 对话中或自动连播小说时不累计息屏时间（也不打断用户手动关屏）
+                screen_idle_seconds_ = 0;
+            } else if (!screen_off_ && screen_timeout_min_ > 0) {
+                uint32_t limit_sec = static_cast<uint32_t>(screen_timeout_min_) * 60;
+                if (++screen_idle_seconds_ >= limit_sec) {
+                    ESP_LOGI(TAG, "Screen inactivity timeout (%d min), turning off backlight",
+                             screen_timeout_min_);
+                    SetScreenOff(true);
+                }
+            }
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 
@@ -899,7 +920,50 @@ void Application::CloseAudioChannel() {
     });
 }
 
+void Application::WakeScreen() {
+    screen_idle_seconds_ = 0;
+    if (!screen_off_) return;
+    screen_off_ = false;
+    auto backlight = Board::GetInstance().GetBacklight();
+    if (backlight) {
+        Settings settings("display", false);
+        int saved = settings.GetInt("brightness", 75);
+        if (saved <= 0) saved = 75;
+        backlight->SetBrightness(static_cast<uint8_t>(saved), false);
+    }
+}
+
+void Application::SetScreenOff(bool off) {
+    screen_idle_seconds_ = 0;
+    screen_off_ = off;
+    auto backlight = Board::GetInstance().GetBacklight();
+    if (!backlight) return;
+    if (off) {
+        backlight->SetBrightness(0, false);
+    } else {
+        Settings settings("display", false);
+        int saved = settings.GetInt("brightness", 75);
+        if (saved <= 0) saved = 75;
+        backlight->SetBrightness(static_cast<uint8_t>(saved), false);
+    }
+}
+
+std::string Application::SetScreenTimeout(int minutes) {
+    if (minutes < 0) minutes = 0;
+    if (minutes > 1440) minutes = 1440;
+    screen_timeout_min_ = minutes;
+    screen_idle_seconds_ = 0;
+    Settings settings("display", true);
+    settings.SetInt("scr_timeout", minutes);
+    if (minutes == 0) {
+        WakeScreen();
+        return "已关闭自动息屏，屏幕将保持常亮。";
+    }
+    return "已将无操作自动息屏时间设置为 " + std::to_string(minutes) + " 分钟。";
+}
+
 void Application::HandleToggleChatEvent() {
+    WakeScreen();
     if (AlarmManager::GetInstance().IsRinging()) {
         AlarmManager::GetInstance().StopRinging();
         return;
@@ -970,6 +1034,7 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
 }
 
 void Application::HandleStartListeningEvent() {
+    WakeScreen();
     auto state = GetDeviceState();
 
     if (state == kDeviceStateNotifying) {
@@ -1023,6 +1088,7 @@ void Application::HandleStopListeningEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
+    WakeScreen();
     if (!protocol_) {
         return;
     }

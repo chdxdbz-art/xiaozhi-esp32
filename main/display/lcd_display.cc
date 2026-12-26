@@ -1180,10 +1180,28 @@ auto img_dsc = image->image_dsc();
     if (lv_image_decoder_get_info(img_dsc, &header) == LV_RESULT_OK && header.w > 0 && header.h > 0) {
         img_w = header.w;
         img_h = header.h;
-    } else {
-        // 解码器不认识这张图（如 WebP / 渐进式 JPEG），直接放弃显示，保留大表情，不画叉叉
-        return;
-    }
+        } else {
+            // 解码器不认识这张图：清掉上一首残留的封面，恢复显示大表情
+            lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
+            if (preview_image_cached_) {
+                lv_image_set_src(preview_image_, nullptr);
+                lv_image_cache_drop(preview_image_cached_->image_dsc());
+                preview_image_cached_.reset();
+            }
+            bool is_music = MusicPlayer::GetInstance().IsPlaying();
+            bool has_lyrics = is_music && MusicPlayer::GetInstance().HasLyrics();
+            if (emoji_box_ != nullptr) {
+                lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+                const char* txt = chat_message_label_ ? lv_label_get_text(chat_message_label_) : "";
+                int32_t emo_y = is_music ? (has_lyrics ? -42 : -22) : ((txt && txt[0] != '\0') ? -82 : 0);
+                lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, emo_y);
+            }
+            if (gif_controller_) {
+                gif_controller_->Start();
+            }
+            SetEmojiBounce(emoji_box_, is_music && !has_lyrics);
+            return;
+        }
 
     if (preview_image_cached_) {
     lv_image_set_src(preview_image_, nullptr);

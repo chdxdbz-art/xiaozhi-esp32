@@ -354,6 +354,27 @@ void ShowSongCoverIfAvailable(const std::string& cover_url) {
         return;
     }
 
+    // 校验图片格式：只放行 PNG 和标准基线 JPEG（拦截 WebP、网页报错文本、渐进式 JPEG）
+    bool format_ok = false;
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(raw_buf);
+    if (total_read >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) {
+        format_ok = true; // PNG
+    } else if (total_read >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8) {
+        // JPEG：扫描是否包含渐进式标记 0xFF 0xC2 (SOF2)，包含则 ESP32 无法解码
+        bool is_progressive = false;
+        for (size_t i = 2; i + 1 < total_read; ++i) {
+            if (bytes[i] == 0xFF && bytes[i + 1] == 0xC2) {
+                is_progressive = true;
+                break;
+            }
+        }
+        format_ok = !is_progressive;
+    }
+    if (!format_ok) {
+        heap_caps_free(raw_buf);
+        return;
+    }
+    
     auto image = std::make_unique<LvglAllocatedImage>(raw_buf, total_read);
     if (!image->IsValid()) {
         return;

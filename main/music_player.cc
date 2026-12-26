@@ -632,7 +632,6 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
     for (size_t i = 0; i < api_list.size(); ++i) {
         if (esp_timer_get_time() > deadline_us) break;
         bool is_lan_api = IsLocalLanUrl(api_list[i]);
-        bool has_choose = (api_list[i].find("choose=1") != std::string::npos);
         int max_attempts = 1;
 
         for (int attempt = 0; attempt < max_attempts; ++attempt) {
@@ -1144,6 +1143,7 @@ bool MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
             dl_pause.store(false);
             if (stop_requested_.load()) break;
 
+            Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE); 
             codec->EnableOutput(true);
             if (!AlarmManager::GetInstance().IsRinging()) {
                 std::string ui_msg;

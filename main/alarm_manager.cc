@@ -18,6 +18,7 @@
 #include <cctype>
 #include <dirent.h>
 
+
 static const char* TAG = "AlarmManager";
 
 void AlarmManager::Init() {
@@ -331,4 +332,51 @@ void AlarmManager::CheckDeepSleep(time_t now) {
     esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(sleep_sec) * 1000000ULL);
     esp_sleep_enable_ext0_wakeup(GPIO_NUM_0, 0); // 支持按 BOOT 键提前唤醒
     esp_deep_sleep_start();
+}
+
+std::string AlarmManager::SetRingtone(const std::string& filename) {
+    if (filename.empty() || filename == "default" || filename == "默认" || filename == "清脆提示音") {
+        ringtone_file_.clear();
+        Settings s("alarm_cfg", true);
+        s.SetString("ringtone", "");
+        return "已将闹钟铃声恢复为默认清脆提示音。";
+    }
+
+    if (!SdNovelManager::GetInstance().InitSdCard()) {
+        return "未检测到 SD 卡，请先插好 SD 卡后再设置歌曲铃声。";
+    }
+
+    std::string matched;
+    std::string exact_path = "/sdcard/" + filename;
+    if (FILE* fp = fopen(exact_path.c_str(), "rb")) {
+        fclose(fp);
+        matched = filename;
+    } else {
+        DIR* dir = opendir("/sdcard");
+        if (dir) {
+            struct dirent* entry;
+            while ((entry = readdir(dir)) != nullptr) {
+                std::string name = entry->d_name;
+                if (name.size() > 4) {
+                    std::string ext = name.substr(name.size() - 4);
+                    std::transform(ext.begin(), ext.end(), ext.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    if (ext == ".mp3" && name.find(filename) != std::string::npos) {
+                        matched = name;
+                        break;
+                    }
+                }
+            }
+            closedir(dir);
+        }
+    }
+
+    if (matched.empty()) {
+        return "在 SD 卡里没有找到包含《" + filename + "》的 MP3 歌曲。";
+    }
+
+    ringtone_file_ = matched;
+    Settings s("alarm_cfg", true);
+    s.SetString("ringtone", ringtone_file_);
+    return "已将闹钟铃声设置为：" + ringtone_file_ + "。";
 }

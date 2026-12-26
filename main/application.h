@@ -111,6 +111,11 @@ public:
     void StopListening();
     void CloseAudioChannel();
 
+    void WakeScreen();
+    void SetScreenOff(bool off);
+    bool IsScreenOff() const { return screen_off_; }
+    std::string SetScreenTimeout(int minutes);
+
     void Reboot();
     void WakeWordInvoke(const std::string& wake_word);
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
@@ -207,6 +212,10 @@ private:
     
     // State change handler called by state machine
     void OnStateChanged(DeviceState old_state, DeviceState new_state);
+
+    uint32_t screen_idle_seconds_ = 0;
+    int screen_timeout_min_ = 20;  // 默认 20 分钟无操作自动息屏，0 表示关闭自动息屏
+    bool screen_off_ = false;
 };
 
 

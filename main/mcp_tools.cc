@@ -18,6 +18,7 @@
 #include "sd_novel_manager.h"
 #include "music_player.h"
 #include "alarm_manager.h"
+#include "astro_ephemeris.h"
 #include "web_search_format.h"
 
 #define TAG "MCP"
@@ -538,6 +539,23 @@ AddTool("self.alarm.set_ringtone",
                  properties["end_hour"].value<int>(),
                  properties["end_minute"].value<int>());
          });
+
+    AddTool("self.astro.get_transit",
+        "本地离线计算精确回归黄道行运星历，并自动比对用户本命盘紧相位。\n"
+        "当用户问今天/每日/某日星盘运势时，mode 传 \"day\"；问本月/每月/某月运势时，mode 传 \"month\"。\n"
+        "Args:\n"
+        "  `mode`: 查询模式，\"day\" 表示每日星历与本命紧相位，\"month\" 表示每月天象汇总。\n"
+        "  `date`: 可选日期；日运传 YYYY-MM-DD，月运传 YYYY-MM；查今天或本月时传空字符串 \"\"。",
+        PropertyList({Property("mode", kPropertyTypeString, std::string("day")),
+                      Property("date", kPropertyTypeString, std::string(""))}),
+        [](const PropertyList& properties) -> ReturnValue {
+            std::string mode = properties["mode"].value<std::string>();
+            std::string date = properties["date"].value<std::string>();
+            if (mode == "month") {
+                return astro::GetMonthlyTransit(date);
+            }
+            return astro::GetDailyTransit(date);
+        });
     
     // Restore the original tools list to the end of the tools list
     std::lock_guard lock(tools_mutex_);

@@ -1258,6 +1258,15 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
 }
 
 void LcdDisplay::SetChatMessage(const char* role, const char* content) {
+    // 屏蔽后台工具调用代码（如 "% self.music.play_song..."、"% search_news..."）显示到屏幕
+    if (content != nullptr) {
+        const char* p = content;
+        while (*p == ' ') ++p;
+        if (p[0] == '%' &&
+            (p[1] == ' ' || (p[1] >= 'a' && p[1] <= 'z') || (p[1] >= 'A' && p[1] <= 'Z'))) {
+            return;
+        }
+    }
     if (!setup_ui_called_) {
         ESP_LOGW(TAG, "SetChatMessage('%s', '%s') called before SetupUI() - message will be lost!",
                  role, content);

@@ -26,9 +26,16 @@
 #include <vector>
 
 static const char* TAG = "MusicPlayer";
-// 默认公网主力源：网易云(vkeys, 流畅音质 quality=2)；遇到 VIP/试听/翻唱自动顺延尝试第2、第3个版本
+// 默认音源顺序：
+// 1. 本地 SD 卡（PlayOnline 开头 <1ms 极速匹配）
+// 2. 电脑端 D:\Music + 在线代搜（先 0.35s 探活 /ping，关机秒跳过，开机最多等 2.5s）
+// 3. 小智自搜第一位：网易云（先直连网易云公开 HTTP 极速源，再走 vkeys 网易云兜底）
+// 4. 小智自搜第二位：酷我（GD 聚合源，128k MP3）
 static const char* DEFAULT_MUSIC_API =
-    "https://api.vkeys.cn/v2/music/netease?word=%s&choose=1&quality=2";
+    "http://192.168.1.3:5000/music?word=%s&choose=1\n"
+    "http://music.163.com/api/search/get/web?s=%s&type=1&limit=6&offset=0\n"
+    "https://api.vkeys.cn/v2/music/netease?word=%s&choose=1&quality=2\n"
+    "https://music-api.gdstudio.xyz/api.php?types=search&source=kuwo&name=%s&count=5&pages=1";
 
 namespace {
 
@@ -367,13 +374,23 @@ std::string FetchLrcText(const std::string& raw) {
     }
     http->Close();
 
+    // 兼容网易云官方 {"lrc":{"lyric":"..."}} 与 GD 聚合 {"lyric":"..."}
     if (!out.empty() && out.front() == '{') {
         cJSON* root = cJSON_Parse(out.c_str());
         if (root) {
-            cJSON* lrc = cJSON_GetObjectItem(root, "lyric");
-            if (!cJSON_IsString(lrc)) lrc = cJSON_GetObjectItem(root, "lrc");
-            if (cJSON_IsString(lrc) && lrc->valuestring) {
+            cJSON* lrc = cJSON_GetObjectItem(root, "lrc");
+            if (cJSON_IsObject(lrc)) {
+                cJSON* inner = cJSON_GetObjectItem(lrc, "lyric");
+                if (cJSON_IsString(inner) && inner->valuestring) {
+                    out = inner->valuestring;
+                }
+            } else if (cJSON_IsString(lrc) && lrc->valuestring) {
                 out = lrc->valuestring;
+            } else {
+                cJSON* direct = cJSON_GetObjectItem(root, "lyric");
+                if (cJSON_IsString(direct) && direct->valuestring) {
+                    out = direct->valuestring;
+                }
             }
             cJSON_Delete(root);
         }
@@ -636,10 +653,16 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
     std::string keyword = artist.empty() ? song_name : (song_name + " " + artist);
     std::string all_apis = GetApiUrl();
 
-    // 整理音源队列：局域网本地电脑最先(0.5s快跳) -> 网易云(vkeys)；自动过滤失效的 QQ 及超时严重的 gdstudio 源
+    // 整理音源队列：
+    // 1. 局域网电脑源（0.35s 探活，关机瞬间跳过）
+    // 2. 网易云（官方公开 HTTP 极速源 + vkeys 网易云）
+    // 3. 酷我（GD 聚合源）
+    // 自动剔除失效的 QQ 音乐源
     std::vector<std::string> lan_apis;
     std::vector<std::string> public_apis;
+    bool has_netease_direct = false;
     bool has_netease_vkeys = false;
+    bool has_kuwo_gd = false;
 
     size_t start = 0;
     while (start < all_apis.size()) {
@@ -649,9 +672,8 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
         while (!line.empty() && line.front() == ' ') line.erase(line.begin());
         if (!line.empty()) {
             if (line.find("/tencent") != std::string::npos ||
-                line.find("source=tencent") != std::string::npos ||
-                line.find("music-api.gdstudio.xyz") != std::string::npos) {
-                // 跳过当前网络环境下 100% 超时/断流的失效公网源
+                line.find("source=tencent") != std::string::npos) {
+                // 跳过失效的 QQ 音乐接口
             } else {
                 if (line.find("api.vkeys.cn") != std::string::npos) {
                     size_t qpos = line.find("quality=4");
@@ -659,9 +681,9 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
                     qpos = line.find("quality=3");
                     if (qpos != std::string::npos) line.replace(qpos, 9, "quality=2");
                 }
-                if (line.find("api.vkeys.cn/v2/music/netease") != std::string::npos) {
-                    has_netease_vkeys = true;
-                }
+                if (line.find("music.163.com/api/search") != std::string::npos) has_netease_direct = true;
+                if (line.find("api.vkeys.cn/v2/music/netease") != std::string::npos) has_netease_vkeys = true;
+                if (line.find("source=kuwo") != std::string::npos) has_kuwo_gd = true;
                 if (IsLocalLanUrl(line)) {
                     lan_apis.push_back(line);
                 } else {
@@ -675,9 +697,15 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
 
     std::vector<std::string> api_list;
     for (const auto& u : lan_apis) api_list.push_back(u);
+    if (!has_netease_direct) {
+        api_list.push_back("http://music.163.com/api/search/get/web?s=%s&type=1&limit=6&offset=0");
+    }
     for (const auto& u : public_apis) api_list.push_back(u);
     if (!has_netease_vkeys) {
         api_list.push_back("https://api.vkeys.cn/v2/music/netease?word=%s&choose=1&quality=2");
+    }
+    if (!has_kuwo_gd) {
+        api_list.push_back("https://music-api.gdstudio.xyz/api.php?types=search&source=kuwo&name=%s&count=5&pages=1");
     }
 
     auto extract_str = [](cJSON* obj, const char* key) -> std::string {
@@ -699,6 +727,21 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
                 if (cJSON_IsString(el) && el->valuestring && el->valuestring[0] != '\0') {
                     if (!joined.empty()) joined += "/";
                     joined += el->valuestring;
+                }
+            }
+            return joined;
+        }
+        cJSON* arts = cJSON_GetObjectItem(obj, "artists");
+        if (cJSON_IsArray(arts)) {
+            std::string joined;
+            cJSON* el = nullptr;
+            cJSON_ArrayForEach(el, arts) {
+                if (cJSON_IsObject(el)) {
+                    cJSON* nm = cJSON_GetObjectItem(el, "name");
+                    if (cJSON_IsString(nm) && nm->valuestring && nm->valuestring[0] != '\0') {
+                        if (!joined.empty()) joined += "/";
+                        joined += nm->valuestring;
+                    }
                 }
             }
             return joined;
@@ -775,7 +818,7 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
     std::string fallback_title;
     std::string fallback_cover;
     std::string fallback_lrc;
-    int64_t deadline_us = esp_timer_get_time() + 14000000;
+    int64_t deadline_us = esp_timer_get_time() + 15000000; // 总搜歌上限 15 秒
 
     auto save_fallback = [&](const std::string& u, const std::string& t,
                              const std::string& c, const std::string& l) {
@@ -791,6 +834,10 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
         if (esp_timer_get_time() > deadline_us) break;
         const std::string& api_tpl = api_list[i];
         bool is_lan_api = IsLocalLanUrl(api_tpl);
+        bool is_netease_direct = (api_tpl.find("music.163.com/api/search") != std::string::npos);
+        bool is_gd_api = (api_tpl.find("types=search") != std::string::npos);
+
+        // 局域网电脑源先做 0.35s 极速 /ping 探活：电脑关机或没开脚本立刻跳过，大头时间留给小智自搜
         if (is_lan_api) {
             size_t scheme_end = api_tpl.find("://");
             size_t path_pos = (scheme_end != std::string::npos)
@@ -810,11 +857,186 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
                 ping->Close();
             }
             if (!alive) {
-                continue; // 电脑关机或未开脚本，0.35秒内跳过，把时间全留给小智
+                ESP_LOGI(TAG, "LAN music server offline, skipping in <350ms");
+                continue;
             }
         }
+
+        // ---- 分支 1：小智直连网易云官方公开 HTTP 搜索（不经第三方中转，无 TLS 握手耗时）----
+        if (is_netease_direct) {
+            std::string req_url = api_tpl;
+            size_t pos = req_url.find("%s");
+            if (pos != std::string::npos) {
+                req_url.replace(pos, 2, UrlEncode(keyword));
+            }
+            auto http = network->CreateHttp(4);
+            if (!http) continue;
+            http->SetTimeout(2500);
+            http->SetHeader("User-Agent", "Mozilla/5.0");
+            http->SetHeader("Referer", "http://music.163.com/");
+            if (auto opened = http->Open("GET", req_url); !opened) {
+                http->Close();
+                continue;
+            }
+            auto st = http->GetStatusCode();
+            if (!st || *st != 200) {
+                http->Close();
+                continue;
+            }
+            std::string body = http->ReadAll();
+            http->Close();
+
+            cJSON* root = cJSON_Parse(body.c_str());
+            if (!root) continue;
+            cJSON* result = cJSON_GetObjectItem(root, "result");
+            cJSON* songs = cJSON_IsObject(result) ? cJSON_GetObjectItem(result, "songs") : nullptr;
+            if (cJSON_IsArray(songs)) {
+                int arr_sz = cJSON_GetArraySize(songs);
+                int matched_free = 0;
+                int need_idx = (index > 1) ? index : 1;
+                for (int k = 0; k < arr_sz; ++k) {
+                    if (esp_timer_get_time() > deadline_us) break;
+                    cJSON* s = cJSON_GetArrayItem(songs, k);
+                    if (!cJSON_IsObject(s)) continue;
+                    // fee: 1=VIP, 4=付费专辑；跳过付费曲
+                    cJSON* fee_item = cJSON_GetObjectItem(s, "fee");
+                    int fee = cJSON_IsNumber(fee_item) ? fee_item->valueint : 0;
+                    if (fee == 1 || fee == 4) continue;
+
+                    std::string sid = extract_str(s, "id");
+                    if (sid.empty()) continue;
+                    std::string t_name = extract_str(s, "name");
+                    std::string t_artist = extract_artist_field(s);
+                    std::string candidate_title = t_name.empty() ? song_name
+                                                                 : (t_artist.empty() ? t_name : (t_name + " - " + t_artist));
+                    if (index <= 1 && is_unwanted_remix(candidate_title)) continue;
+
+                    std::string candidate_url = "http://music.163.com/song/media/outer/url?id=" + sid + ".mp3";
+                    ProbeResult pr = probe_audio_url(candidate_url);
+                    if (pr != ProbeResult::kOk) continue;
+
+                    matched_free++;
+                    if (matched_free < need_idx) continue;
+
+                    out_url = candidate_url;
+                    out_title = candidate_title;
+                    {
+                        std::lock_guard<std::mutex> lock(g_meta_mtx);
+                        g_current_cover_url.clear();
+                        g_current_lrc_raw = "http://music.163.com/api/song/lyric?id=" + sid + "&lv=1&kv=1&tv=-1";
+                    }
+                    cJSON_Delete(root);
+                    return true;
+                }
+            }
+            cJSON_Delete(root);
+            continue;
+        }
+
+        // ---- 分支 2：GD 聚合两步源（酷我作为小智自搜第二位）----
+        if (is_gd_api) {
+            std::string req_url = api_tpl;
+            size_t pos = req_url.find("%s");
+            if (pos != std::string::npos) {
+                req_url.replace(pos, 2, UrlEncode(keyword));
+            }
+            auto http = network->CreateHttp(4);
+            if (!http) continue;
+            http->SetTimeout(3500);
+            http->SetHeader("User-Agent", "Mozilla/5.0");
+            if (auto opened = http->Open("GET", req_url); !opened) {
+                http->Close();
+                continue;
+            }
+            auto st = http->GetStatusCode();
+            if (!st || *st != 200) {
+                http->Close();
+                continue;
+            }
+            std::string body = http->ReadAll();
+            http->Close();
+
+            cJSON* root = cJSON_Parse(body.c_str());
+            if (!root) continue;
+            if (cJSON_IsArray(root)) {
+                int arr_sz = cJSON_GetArraySize(root);
+                std::string base_url = api_tpl.substr(0, api_tpl.find('?'));
+                std::string default_src = (api_tpl.find("source=netease") != std::string::npos) ? "netease" : "kuwo";
+                int start_idx = (index > 1) ? (index - 1) : 0;
+                int max_check = (index > 1) ? 1 : 2;
+                for (int k = 0; k < max_check && (start_idx + k) < arr_sz; ++k) {
+                    if (esp_timer_get_time() > deadline_us) break;
+                    cJSON* item = cJSON_GetArrayItem(root, start_idx + k);
+                    if (!cJSON_IsObject(item)) continue;
+                    std::string track_id = extract_str(item, "id");
+                    if (track_id.empty()) continue;
+                    std::string src_name = extract_str(item, "source");
+                    if (src_name.empty()) src_name = default_src;
+                    std::string t_name = extract_str(item, "name");
+                    std::string t_artist = extract_artist_field(item);
+                    std::string candidate_title = t_name.empty() ? song_name
+                                                                 : (t_artist.empty() ? t_name : (t_name + " - " + t_artist));
+                    if (index <= 1 && is_unwanted_remix(candidate_title) && (start_idx + k + 1) < arr_sz && k == 0) {
+                        continue;
+                    }
+
+                    std::string url_api = base_url + "?types=url&source=" + src_name +
+                                          "&id=" + UrlEncode(track_id) + "&br=128";
+                    auto uhttp = network->CreateHttp(4);
+                    if (!uhttp) break;
+                    uhttp->SetTimeout(3500);
+                    uhttp->SetHeader("User-Agent", "Mozilla/5.0");
+                    if (auto uopen = uhttp->Open("GET", url_api); !uopen) {
+                        uhttp->Close();
+                        continue;
+                    }
+                    auto ust = uhttp->GetStatusCode();
+                    if (!ust || *ust != 200) {
+                        uhttp->Close();
+                        continue;
+                    }
+                    std::string ubody = uhttp->ReadAll();
+                    uhttp->Close();
+
+                    cJSON* uroot = cJSON_Parse(ubody.c_str());
+                    if (!uroot) continue;
+                    std::string candidate_url = extract_str(uroot, "url");
+                    cJSON_Delete(uroot);
+
+                    if (candidate_url.empty() || IsUnsupportedAudioFormat(candidate_url)) continue;
+                    ProbeResult pr = ProbeResult::kOk;
+                    if (esp_timer_get_time() < deadline_us) {
+                        pr = probe_audio_url(candidate_url);
+                    }
+                    if (pr == ProbeResult::kDead) continue;
+
+                    std::string lrc_id = extract_str(item, "lyric_id");
+                    if (lrc_id.empty()) lrc_id = track_id;
+                    std::string candidate_lrc = base_url + "?types=lyric&source=" + src_name +
+                                                "&id=" + UrlEncode(lrc_id);
+
+                    if (index <= 1 && (pr == ProbeResult::kSmallPreview || is_unwanted_remix(candidate_title))) {
+                        save_fallback(candidate_url, candidate_title, "", candidate_lrc);
+                        continue;
+                    }
+
+                    out_url = candidate_url;
+                    out_title = candidate_title;
+                    {
+                        std::lock_guard<std::mutex> lock(g_meta_mtx);
+                        g_current_cover_url.clear();
+                        g_current_lrc_raw = candidate_lrc;
+                    }
+                    cJSON_Delete(root);
+                    return true;
+                }
+            }
+            cJSON_Delete(root);
+            continue;
+        }
+
+        // ---- 分支 3：一步直出源（局域网电脑服务端 / vkeys 网易云）----
         bool has_choose = (api_tpl.find("choose=1") != std::string::npos);
-        // 点歌未指定版本时，若第1个结果是 VIP/试听/DJ，自动顺延尝试第2、第3个版本
         int max_attempts = (!is_lan_api && has_choose && index <= 1) ? 3 : 1;
 
         for (int attempt = 0; attempt < max_attempts; ++attempt) {
@@ -837,7 +1059,8 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
 
             auto http = network->CreateHttp(4);
             if (!http) break;
-            http->SetTimeout(is_lan_api ? 2500 : 5000);
+            // 电脑端探活已过，给 2.5 秒（Python 内部限制 2.0 秒）；公网 vkeys 给 4.5 秒
+            http->SetTimeout(is_lan_api ? 2500 : 4500);
             http->SetHeader("User-Agent", "Mozilla/5.0");
             if (auto opened = http->Open("GET", req_url); !opened) {
                 http->Close();
@@ -1287,7 +1510,6 @@ bool MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
     std::atomic<bool> dl_pause{false};
     std::atomic<bool> dl_done{false};
     auto* dl_args = new DownloadTaskArgs{&rb, &dl_stop, &dl_pause, &dl_done, is_local, target};
-    // 下载任务栈从 6KB 扩至 8KB，防止网络读取/重连时溢栈
     if (xTaskCreate(DownloadTaskEntry, "music_dl", 8192, dl_args, 4, nullptr) != pdPASS) {
         delete dl_args;
         esp_mp3_dec_close(dec_handle);
@@ -1327,7 +1549,7 @@ bool MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
     };
     constexpr size_t kMusicEmotionCount = sizeof(kMusicEmotions) / sizeof(kMusicEmotions[0]);
     size_t cur_emo_idx = 0;
-    int64_t last_emo_switch_us = esp_timer_get_time(); // 首帧不抢刷，8秒后再柔和切换
+    int64_t last_emo_switch_us = esp_timer_get_time();
     bool animate_music_emoji = (!g_current_has_cover.load() && lyrics.empty() &&
                                 !AlarmManager::GetInstance().IsRinging());
 

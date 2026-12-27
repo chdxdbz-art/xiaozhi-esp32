@@ -178,6 +178,7 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
     ESP_LOGI(TAG, "Initialize LVGL port");
     lvgl_port_cfg_t port_cfg = ESP_LVGL_PORT_INIT_CONFIG();
     port_cfg.task_priority = 1;
+    port_cfg.task_stack = 10240;
 #if CONFIG_SOC_CPU_CORES_NUM > 1
     port_cfg.task_affinity = 1;
 #endif
@@ -335,6 +336,12 @@ LcdDisplay::~LcdDisplay() {
 
     if (gif_controller_) {
         gif_controller_->Stop();
+        if (emoji_image_ != nullptr) {
+            lv_image_set_src(emoji_image_, nullptr);
+        }
+        if (gif_controller_->image_dsc() != nullptr) {
+            lv_image_cache_drop(gif_controller_->image_dsc());
+        }
         gif_controller_.reset();
     }
 
@@ -1002,28 +1009,10 @@ void LcdDisplay::SetupUI() {
     lv_obj_add_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN);
 }
 
-static void EmojiBounceAnimCb(void* obj, int32_t v) {
-    int32_t offset = (lv_trigo_sin(static_cast<int16_t>(v)) * 10) / 32767;
-    lv_obj_set_style_translate_y(static_cast<lv_obj_t*>(obj), offset, 0);
-}
-
 static void SetEmojiBounce(lv_obj_t* emoji_box, bool enable) {
-    if (!emoji_box) return;
-    if (enable) {
-        if (lv_anim_get(emoji_box, EmojiBounceAnimCb) != nullptr) return;
-        lv_anim_t anim;
-        lv_anim_init(&anim);
-        lv_anim_set_var(&anim, emoji_box);
-        lv_anim_set_values(&anim, 0, 360);
-        lv_anim_set_duration(&anim, 1400);
-        lv_anim_set_repeat_count(&anim, LV_ANIM_REPEAT_INFINITE);
-        lv_anim_set_exec_cb(&anim, EmojiBounceAnimCb);
-        lv_anim_start(&anim);
-    } else {
-        if (lv_anim_delete(emoji_box, EmojiBounceAnimCb)) {
-            lv_obj_set_style_translate_y(emoji_box, 0, 0);
-        }
-    }
+    // 禁用连续 30fps 上下弹跳动画，避免放歌时 LVGL/SPI 高频刷新导致 Core1 崩溃、白屏或底噪
+    (void)emoji_box;
+    (void)enable;
 }
 
 void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
@@ -1304,6 +1293,12 @@ bool LcdDisplay::SetEmotion(const char* emotion) {
         DisplayLockGuard lock(this);
         if (gif_controller_) {
             gif_controller_->Stop();
+            if (emoji_image_ != nullptr) {
+                lv_image_set_src(emoji_image_, nullptr);
+            }
+            if (gif_controller_->image_dsc() != nullptr) {
+                lv_image_cache_drop(gif_controller_->image_dsc());
+            }
             gif_controller_.reset();
         }
         lv_obj_set_style_text_font(emoji_label_, emotion_font, 0);
@@ -1316,6 +1311,12 @@ bool LcdDisplay::SetEmotion(const char* emotion) {
     DisplayLockGuard lock(this);
     if (gif_controller_) {
         gif_controller_->Stop();
+        if (emoji_image_ != nullptr) {
+            lv_image_set_src(emoji_image_, nullptr);
+        }
+        if (gif_controller_->image_dsc() != nullptr) {
+            lv_image_cache_drop(gif_controller_->image_dsc());
+        }
         gif_controller_.reset();
     }
     auto apply_emoji_scale = [this](const lv_image_dsc_t* dsc) {

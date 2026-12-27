@@ -540,21 +540,64 @@ AddTool("self.alarm.set_ringtone",
                  properties["end_minute"].value<int>());
          });
 
-    AddTool("self.astro.get_transit",
-        "本地离线计算精确回归黄道行运星历，并自动比对用户本命盘紧相位。\n"
-        "当用户问今天/每日/某日星盘运势时，mode 传 \"day\"；问本月/每月/某月运势时，mode 传 \"month\"。\n"
+AddTool("self.astro.get_transit",
+        "本地离线计算精确回归黄道行运星历，并动态比对本命盘紧相位。\n"
         "Args:\n"
-        "  `mode`: 查询模式，\"day\" 表示每日星历与本命紧相位，\"month\" 表示每月天象汇总。\n"
-        "  `date`: 可选日期；日运传 YYYY-MM-DD，月运传 YYYY-MM；查今天或本月时传空字符串 \"\"。",
+        "  `mode`: \"day\" 查每日运势与紧相位，\"month\" 查每月天象汇总，\"natal\" 查某人本命星盘。\n"
+        "  `date`: 目标日期；day 传 YYYY-MM-DD，month 传 YYYY-MM，查今天/本月传空字符串 \"\"。\n"
+        "  `birth`: 可选，临时算别人时传入对方出生时间（YYYY-MM-DD 或 YYYY-MM-DD HH:MM，北京时间）；查默认主人时留空 \"\"。\n"
+        "  `city`: 可选，临时算别人时传入对方出生城市（如 \"上海\"）；查默认主人时留空 \"\"。",
         PropertyList({Property("mode", kPropertyTypeString, std::string("day")),
-                      Property("date", kPropertyTypeString, std::string(""))}),
+                      Property("date", kPropertyTypeString, std::string("")),
+                      Property("birth", kPropertyTypeString, std::string("")),
+                      Property("city", kPropertyTypeString, std::string(""))}),
         [](const PropertyList& properties) -> ReturnValue {
             std::string mode = properties["mode"].value<std::string>();
             std::string date = properties["date"].value<std::string>();
-            if (mode == "month") {
-                return astro::GetMonthlyTransit(date);
+            std::string birth = properties["birth"].value<std::string>();
+            std::string city = properties["city"].value<std::string>();
+
+            astro::BirthProfile profile;
+            if (!birth.empty()) {
+                profile.birth_dt = birth;
+                profile.city = city;
+            } else {
+                Settings settings("astro", false);
+                profile.birth_dt = settings.GetString("birth_dt");
+                profile.city = settings.GetString("city");
+                if (profile.birth_dt.empty()) {
+                    profile.birth_dt = "1996-08-21 14:52";
+                    profile.city = "杭州";
+                }
             }
-            return astro::GetDailyTransit(date);
+
+            if (mode == "natal") {
+                return astro::GetNatalSummary(profile);
+            }
+            if (mode == "month") {
+                return astro::GetMonthlyTransit(date, profile);
+            }
+            return astro::GetDailyTransit(date, profile);
+        });
+
+AddTool("self.astro.set_profile",
+        "修改并永久保存设备默认主人的星盘出生档案（换人使用时调用）。\n"
+        "Args:\n"
+        "  `birth`: 出生日期时间（北京时间），格式 YYYY-MM-DD 或 YYYY-MM-DD HH:MM（带精确时刻可算月亮与上升）。\n"
+        "  `city`: 可选出生城市名（如 \"杭州\"、\"北京\"、\"上海\"），用于计算上升点与天顶。",
+        PropertyList({Property("birth", kPropertyTypeString),
+                      Property("city", kPropertyTypeString, std::string(""))}),
+        [](const PropertyList& properties) -> ReturnValue {
+            std::string birth = properties["birth"].value<std::string>();
+            std::string city = properties["city"].value<std::string>();
+            if (!astro::ValidateBirthDateTime(birth)) {
+                return "出生日期格式不对，请提供 YYYY-MM-DD 或 YYYY-MM-DD HH:MM（支持 1900-2050 年）。";
+            }
+            Settings settings("astro", true);
+            settings.SetString("birth_dt", birth);
+            settings.SetString("city", city);
+            astro::BirthProfile profile{birth, city};
+            return "已更新默认主人星盘档案。\n" + astro::GetNatalSummary(profile);
         });
     
     // Restore the original tools list to the end of the tools list

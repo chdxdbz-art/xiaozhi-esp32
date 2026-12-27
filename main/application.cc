@@ -25,6 +25,74 @@
 
 #define TAG "Application"
 
+namespace {
+
+struct DeferredTimerCtx {
+    Application* app = nullptr;
+    std::function<void()> on_fire;
+};
+
+esp_timer_handle_t g_tts_stop_timer = nullptr;
+esp_timer_handle_t g_listen_tail_timer = nullptr;
+DeferredTimerCtx g_tts_stop_ctx{};
+DeferredTimerCtx g_listen_tail_ctx{};
+bool g_defer_listen_tail = false;
+
+void StopVoiceTailTimers() {
+    if (g_tts_stop_timer != nullptr) {
+        esp_timer_stop(g_tts_stop_timer);
+    }
+    if (g_listen_tail_timer != nullptr) {
+        esp_timer_stop(g_listen_tail_timer);
+    }
+    g_tts_stop_ctx.on_fire = nullptr;
+    g_listen_tail_ctx.on_fire = nullptr;
+    g_defer_listen_tail = false;
+}
+
+void DeleteVoiceTailTimers() {
+    StopVoiceTailTimers();
+    if (g_tts_stop_timer != nullptr) {
+        esp_timer_delete(g_tts_stop_timer);
+        g_tts_stop_timer = nullptr;
+    }
+    if (g_listen_tail_timer != nullptr) {
+        esp_timer_delete(g_listen_tail_timer);
+        g_listen_tail_timer = nullptr;
+    }
+}
+
+void StartDeferredTimer(esp_timer_handle_t& timer, DeferredTimerCtx& ctx, const char* name,
+                        Application* app, uint32_t delay_ms, std::function<void()> cb) {
+    ctx.app = app;
+    ctx.on_fire = std::move(cb);
+    if (timer == nullptr) {
+        esp_timer_create_args_t args = {
+            .callback =
+                [](void* arg) {
+                    auto* c = static_cast<DeferredTimerCtx*>(arg);
+                    if (c && c->app) {
+                        c->app->Schedule([c]() {
+                            if (c->on_fire) {
+                                auto fn = std::move(c->on_fire);
+                                fn();
+                            }
+                        });
+                    }
+                },
+            .arg = &ctx,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = name,
+            .skip_unhandled_events = true,
+        };
+        ESP_ERROR_CHECK(esp_timer_create(&args, &timer));
+    }
+    esp_timer_stop(timer);
+    ESP_ERROR_CHECK(esp_timer_start_once(timer, static_cast<uint64_t>(delay_ms) * 1000));
+}
+
+}  // namespace
+
 Application::Application() : notify_player_(audio_service_) {
     event_group_ = xEventGroupCreate();
 
@@ -52,6 +120,7 @@ Application::Application() : notify_player_(audio_service_) {
 }
 
 Application::~Application() {
+    DeleteVoiceTailTimers();
     notify_player_.Stop();
     if (clock_timer_handle_ != nullptr) {
         esp_timer_stop(clock_timer_handle_);
@@ -247,12 +316,21 @@ void Application::Run() {
             if (audio_service_.IsPlaybackIdle()) {
                 notify_player_.OnPlaybackDrained();
             }
-            // Deferred listening start (auto mode): the playback queue has
-            // drained, so it is now safe to enable voice processing.
             if (pending_listening_start_ && GetDeviceState() == kDeviceStateListening &&
                 audio_service_.IsPlaybackIdle()) {
                 pending_listening_start_ = false;
-                StartListeningAudio();
+                if (g_defer_listen_tail) {
+                    g_defer_listen_tail = false;
+                    // 等 220ms 让 I2S DMA 硬件缓冲里最后一个字的尾音完整出喇叭再开麦
+                    StartDeferredTimer(g_listen_tail_timer, g_listen_tail_ctx, "listen_tail",
+                                       this, 220, [this]() {
+                                           if (GetDeviceState() == kDeviceStateListening) {
+                                               StartListeningAudio();
+                                           }
+                                       });
+                } else {
+                    StartListeningAudio();
+                }
             }
         }
 
@@ -754,39 +832,34 @@ void Application::InitializeProtocol() {
                 Schedule([this, epoch]() {
                     {
                         std::lock_guard<std::mutex> lock(tts_buffer_mutex_);
-                        if (epoch != tts_epoch_) {
+                        if (epoch != tts_epoch_ || !tts_accepting_) {
                             return;
                         }
-                        tts_accepting_ = false;
                     }
-                    if (GetDeviceState() == kDeviceStateSpeaking) {
-                        if (SdNovelManager::GetInstance().IsAutoReading() && !aborted_) {
-                            SdNovelManager::GetInstance().SetPendingNextPage(true);
-                        }
-                        if (listening_mode_ == kListeningModeManualStop) {
-                            SetDeviceState(kDeviceStateIdle);
-                        } else {
-                            SetDeviceState(kDeviceStateListening);
-                        }
-                    }
+                    // 收到 tts stop 后宽限 220ms，兜住晚到的最后几帧 UDP 尾音包再切聆听
+                    StartDeferredTimer(g_tts_stop_timer, g_tts_stop_ctx, "tts_stop_delay",
+                                       this, 220, [this, epoch]() {
+                                           {
+                                               std::lock_guard<std::mutex> lock(tts_buffer_mutex_);
+                                               if (epoch != tts_epoch_ || !tts_accepting_) {
+                                                   return;
+                                               }
+                                               tts_accepting_ = false;
+                                           }
+                                           if (GetDeviceState() == kDeviceStateSpeaking) {
+                                               if (SdNovelManager::GetInstance().IsAutoReading() && !aborted_) {
+                                                   SdNovelManager::GetInstance().SetPendingNextPage(true);
+                                               }
+                                               if (listening_mode_ == kListeningModeManualStop) {
+                                                   SetDeviceState(kDeviceStateIdle);
+                                               } else {
+                                                   g_defer_listen_tail = true;
+                                                   SetDeviceState(kDeviceStateListening);
+                                               }
+                                           }
+                                       });
                 });
-            } else if (strcmp(state->valuestring, "sentence_start") == 0) {
-                auto text = cJSON_GetObjectItem(root, "text");
-                if (cJSON_IsString(text)) {
-                    std::vector<TextGlyph> glyphs;
-                    uint8_t bpp = 0;
-                    if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
-                        glyphs.clear();
-                    }
-                    ESP_LOGI(TAG, "<< %s", text->valuestring);
-                    Schedule([display, message = std::string(text->valuestring),
-                              glyphs = std::move(glyphs), bpp]() {
-                        display->AddTextGlyphs(glyphs, bpp);
-                        display->SetChatMessage("assistant", message.c_str());
-                    });
-                }
-            }
-        } else if (strcmp(type->valuestring, "stt") == 0) {
+            } else if (strcmp(type->valuestring, "stt") == 0) {
             auto text = cJSON_GetObjectItem(root, "text");
             if (cJSON_IsString(text)) {
                 std::vector<TextGlyph> glyphs;
@@ -1203,6 +1276,13 @@ void Application::HandleStateChangedEvent() {
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
     pending_listening_start_ = false;
+    if (new_state != kDeviceStateListening) {
+        if (g_listen_tail_timer != nullptr) {
+            esp_timer_stop(g_listen_tail_timer);
+        }
+        g_listen_tail_ctx.on_fire = nullptr;
+        g_defer_listen_tail = false;
+    }
 
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
@@ -1239,9 +1319,17 @@ void Application::HandleStateChangedEvent() {
                 // defer the start until MAIN_EVENT_PLAYBACK_DRAINED arrives.
                 if (listening_mode_ == kListeningModeAutoStop && !audio_service_.IsPlaybackIdle()) {
                     pending_listening_start_ = true;
+                } else if (g_defer_listen_tail) {
+                    g_defer_listen_tail = false;
+                    StartDeferredTimer(g_listen_tail_timer, g_listen_tail_ctx, "listen_tail",
+                                       this, 220, [this]() {
+                                           if (GetDeviceState() == kDeviceStateListening) {
+                                               StartListeningAudio();
+                                           }
+                                       });
                 } else {
                     StartListeningAudio();
-                }
+                }            
             } else {
                 ConfigureWakeWordForListening();
             }
@@ -1682,6 +1770,7 @@ void Application::ResetProtocol() {
         }
         protocol_.reset();
         CancelTts();
+        StopVoiceTailTimers();
         // A closed channel may not emit a close callback. A delayed playback
         // drain or queued TTS stop must not resume listening on a dead session.
         pending_listening_start_ = false;

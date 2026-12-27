@@ -42,6 +42,7 @@ std::string g_current_cover_url;
 std::string g_current_lrc_raw;
 std::vector<LyricLine> g_current_lyrics;
 std::atomic<bool> g_current_has_cover{false};
+std::atomic<uint32_t> g_track_epoch{0};
 
 struct PsramRingBuffer {
     uint8_t* data = nullptr;

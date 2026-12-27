@@ -316,6 +316,8 @@ void Application::Run() {
             if (audio_service_.IsPlaybackIdle()) {
                 notify_player_.OnPlaybackDrained();
             }
+            // Deferred listening start (auto mode): the playback queue has
+            // drained, so it is now safe to enable voice processing.
             if (pending_listening_start_ && GetDeviceState() == kDeviceStateListening &&
                 audio_service_.IsPlaybackIdle()) {
                 pending_listening_start_ = false;
@@ -859,7 +861,23 @@ void Application::InitializeProtocol() {
                                            }
                                        });
                 });
-            } else if (strcmp(type->valuestring, "stt") == 0) {
+            } else if (strcmp(state->valuestring, "sentence_start") == 0) {
+                auto text = cJSON_GetObjectItem(root, "text");
+                if (cJSON_IsString(text)) {
+                    std::vector<TextGlyph> glyphs;
+                    uint8_t bpp = 0;
+                    if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
+                        glyphs.clear();
+                    }
+                    ESP_LOGI(TAG, "<< %s", text->valuestring);
+                    Schedule([display, message = std::string(text->valuestring),
+                              glyphs = std::move(glyphs), bpp]() {
+                        display->AddTextGlyphs(glyphs, bpp);
+                        display->SetChatMessage("assistant", message.c_str());
+                    });
+                }
+            }
+        } else if (strcmp(type->valuestring, "stt") == 0) {
             auto text = cJSON_GetObjectItem(root, "text");
             if (cJSON_IsString(text)) {
                 std::vector<TextGlyph> glyphs;
@@ -1044,7 +1062,7 @@ void Application::HandleToggleChatEvent() {
     SdNovelManager::GetInstance().SetAutoRead(false);
     MusicPlayer::GetInstance().Stop();
     auto state = GetDeviceState();
-    
+
     if (state == kDeviceStateNotifying) {
         StopNotification();
         state = kDeviceStateIdle;
@@ -1176,11 +1194,11 @@ void Application::HandleWakeWordDetectedEvent() {
 
     SdNovelManager::GetInstance().SetAutoRead(false);
     MusicPlayer::GetInstance().PauseForVoice();
-    
+
     auto state = GetDeviceState();
     auto wake_word = audio_service_.GetLastWakeWord();
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
-    
+
     if (state == kDeviceStateIdle) {
         BeginWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateNotifying) {
@@ -1329,7 +1347,7 @@ void Application::HandleStateChangedEvent() {
                                        });
                 } else {
                     StartListeningAudio();
-                }            
+                }
             } else {
                 ConfigureWakeWordForListening();
             }
@@ -1440,12 +1458,12 @@ void Application::StartListeningAudio() {
     }
 
     if (SdNovelManager::GetInstance().ConsumePendingNextPage()) {
-    audio_service_.EnableVoiceProcessing(false);
-    audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
-    protocol_->SendWakeWordDetected("请调用 self.novel.next_page 继续朗读下一页");
-    return;
+        audio_service_.EnableVoiceProcessing(false);
+        audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+        protocol_->SendWakeWordDetected("请调用 self.novel.next_page 继续朗读下一页");
+        return;
     }
-    
+
     // Send the start listening command
     protocol_->SendStartListening(listening_mode_);
     audio_service_.EnableVoiceProcessing(true);

@@ -791,6 +791,28 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
         if (esp_timer_get_time() > deadline_us) break;
         const std::string& api_tpl = api_list[i];
         bool is_lan_api = IsLocalLanUrl(api_tpl);
+        if (is_lan_api) {
+            size_t scheme_end = api_tpl.find("://");
+            size_t path_pos = (scheme_end != std::string::npos)
+                                  ? api_tpl.find('/', scheme_end + 3)
+                                  : std::string::npos;
+            std::string ping_url = (path_pos != std::string::npos)
+                                       ? (api_tpl.substr(0, path_pos) + "/ping")
+                                       : api_tpl;
+            auto ping = network->CreateHttp(4);
+            bool alive = false;
+            if (ping) {
+                ping->SetTimeout(350);
+                if (auto opened = ping->Open("GET", ping_url); opened) {
+                    auto st = ping->GetStatusCode();
+                    if (st && *st > 0) alive = true;
+                }
+                ping->Close();
+            }
+            if (!alive) {
+                continue; // 电脑关机或未开脚本，0.35秒内跳过，把时间全留给小智
+            }
+        }
         bool has_choose = (api_tpl.find("choose=1") != std::string::npos);
         // 点歌未指定版本时，若第1个结果是 VIP/试听/DJ，自动顺延尝试第2、第3个版本
         int max_attempts = (!is_lan_api && has_choose && index <= 1) ? 3 : 1;
@@ -815,7 +837,7 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
 
             auto http = network->CreateHttp(4);
             if (!http) break;
-            http->SetTimeout(is_lan_api ? 500 : 5000);
+            http->SetTimeout(is_lan_api ? 2500 : 5000);
             http->SetHeader("User-Agent", "Mozilla/5.0");
             if (auto opened = http->Open("GET", req_url); !opened) {
                 http->Close();

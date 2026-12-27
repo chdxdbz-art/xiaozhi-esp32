@@ -25,6 +25,7 @@ struct CityCoord {
     double lon;
 };
 
+// 覆盖全国主要省会/地级市及常见海外城市（仅占 Flash，不占运行内存）
 constexpr CityCoord kCities[] = {
     {"北京", 39.9042, 116.4074}, {"上海", 31.2304, 121.4737},
     {"杭州", 30.2741, 120.1551}, {"广州", 23.1291, 113.2644},
@@ -35,23 +36,53 @@ constexpr CityCoord kCities[] = {
     {"长沙", 28.2282, 112.9388}, {"郑州", 34.7466, 113.6253},
     {"青岛", 36.0671, 120.3826}, {"厦门", 24.4798, 118.0894},
     {"宁波", 29.8683, 121.5440}, {"温州", 28.0006, 120.6721},
-    {"合肥", 31.8206, 117.2272}, {"福州", 26.0745, 119.2965},
-    {"济南", 36.6512, 117.1201}, {"沈阳", 41.8057, 123.4315},
-    {"大连", 38.9140, 121.6147}, {"哈尔滨", 45.8038, 126.5350},
-    {"长春", 43.8171, 125.3235}, {"昆明", 25.0389, 102.7183},
+    {"嘉兴", 30.7461, 120.7555}, {"绍兴", 30.0024, 120.5821},
+    {"金华", 29.0791, 119.6474}, {"台州", 28.6564, 121.4208},
+    {"湖州", 30.8943, 120.0868}, {"衢州", 28.9358, 118.8744},
+    {"丽水", 28.4676, 119.9229}, {"舟山", 29.9855, 122.2072},
+    {"无锡", 31.4912, 120.3119}, {"常州", 31.8107, 119.9737},
+    {"南通", 31.9802, 120.8943}, {"扬州", 32.3942, 119.4129},
+    {"徐州", 34.2044, 117.2859}, {"镇江", 32.1878, 119.4258},
+    {"盐城", 33.3474, 120.1636}, {"泰州", 32.4558, 119.9231},
+    {"佛山", 23.0215, 113.1214}, {"东莞", 23.0207, 113.7518},
+    {"珠海", 22.2710, 113.5767}, {"惠州", 23.1118, 114.4162},
+    {"中山", 22.5176, 113.3928}, {"江门", 22.5787, 113.0819},
+    {"汕头", 23.3541, 116.6820}, {"湛江", 21.2707, 110.3594},
+    {"合肥", 31.8206, 117.2272}, {"芜湖", 31.3529, 118.4331},
+    {"福州", 26.0745, 119.2965}, {"泉州", 24.8741, 118.6757},
+    {"漳州", 24.5130, 117.6471}, {"济南", 36.6512, 117.1201},
+    {"烟台", 37.4638, 121.4479}, {"潍坊", 36.7069, 119.1618},
+    {"威海", 37.5131, 122.1204}, {"济宁", 35.4149, 116.5871},
+    {"临沂", 35.1047, 118.3564}, {"沈阳", 41.8057, 123.4315},
+    {"大连", 38.9140, 121.6147}, {"鞍山", 41.1085, 122.9946},
+    {"哈尔滨", 45.8038, 126.5350}, {"大庆", 46.5893, 125.1038},
+    {"齐齐哈尔", 47.3543, 123.9182}, {"长春", 43.8171, 125.3235},
+    {"吉林", 43.8379, 126.5496}, {"昆明", 25.0389, 102.7183},
     {"贵阳", 26.6470, 106.6302}, {"南宁", 22.8170, 108.3665},
-    {"海口", 20.0440, 110.1999}, {"石家庄", 38.0428, 114.5149},
-    {"太原", 37.8706, 112.5489}, {"南昌", 28.6820, 115.8579},
-    {"兰州", 36.0611, 103.8343}, {"乌鲁木齐", 43.8256, 87.6168},
-    {"拉萨", 29.6500, 91.1000},  {"呼和浩特", 40.8414, 111.7519},
+    {"桂林", 25.2736, 110.2900}, {"柳州", 24.3255, 109.4159},
+    {"海口", 20.0440, 110.1999}, {"三亚", 18.2528, 109.5119},
+    {"石家庄", 38.0428, 114.5149}, {"唐山", 39.6309, 118.1802},
+    {"保定", 38.8739, 115.4648}, {"廊坊", 39.5380, 116.6838},
+    {"邯郸", 36.6256, 114.5390}, {"秦皇岛", 39.9354, 119.6005},
+    {"太原", 37.8706, 112.5489}, {"大同", 40.0768, 113.3001},
+    {"南昌", 28.6820, 115.8579}, {"赣州", 25.8318, 114.9350},
+    {"九江", 29.7051, 116.0019}, {"洛阳", 34.6197, 112.4540},
+    {"宜昌", 30.6920, 111.2865}, {"襄阳", 32.0090, 112.1224},
+    {"株洲", 27.8274, 113.1338}, {"岳阳", 29.3571, 113.1289},
+    {"绵阳", 31.4675, 104.6791}, {"兰州", 36.0611, 103.8343},
+    {"乌鲁木齐", 43.8256, 87.6168}, {"拉萨", 29.6500, 91.1000},
+    {"呼和浩特", 40.8414, 111.7519}, {"包头", 40.6574, 109.8404},
     {"银川", 38.4872, 106.2309}, {"西宁", 36.6171, 101.7782},
-    {"无锡", 31.4912, 120.3119}, {"佛山", 23.0215, 113.1214},
-    {"东莞", 23.0207, 113.7518}, {"香港", 22.3193, 114.1694},
-    {"澳门", 22.1987, 113.5439}, {"台北", 25.0330, 121.5654},
-    {"东京", 35.6762, 139.6503}, {"首尔", 37.5665, 126.9780},
-    {"新加坡", 1.3521, 103.8198}, {"伦敦", 51.5074, -0.1278},
+    {"香港", 22.3193, 114.1694}, {"澳门", 22.1987, 113.5439},
+    {"台北", 25.0330, 121.5654}, {"高雄", 22.6273, 120.3014},
+    {"东京", 35.6762, 139.6503}, {"大阪", 34.6937, 135.5023},
+    {"首尔", 37.5665, 126.9780}, {"新加坡", 1.3521, 103.8198},
+    {"曼谷", 13.7563, 100.5018}, {"吉隆坡", 3.1390, 101.6869},
+    {"伦敦", 51.5074, -0.1278}, {"巴黎", 48.8566, 2.3522},
     {"纽约", 40.7128, -74.0060}, {"洛杉矶", 34.0522, -118.2437},
-    {"悉尼", -33.8688, 151.2093}
+    {"旧金山", 37.7749, -122.4194}, {"温哥华", 49.2827, -123.1207},
+    {"多伦多", 43.6532, -79.3832}, {"悉尼", -33.8688, 151.2093},
+    {"墨尔本", -37.8136, 144.9631}
 };
 
 struct Elem {
@@ -229,7 +260,7 @@ double MoonLongitude(double T) {
 }
 
 void ComputePositionsJD(double jd_utc, double out_lon[kPlanetCount]) {
-    double dt_sec = (jd_utc >= 2458849.5) ? 69.2 : 62.0;  // 2020年后用69.2s，之前用62s
+    double dt_sec = (jd_utc >= 2458849.5) ? 69.2 : 62.0;
     double T = (jd_utc + dt_sec / 86400.0 - 2451545.0) / 36525.0;
     double prec = (5029.0966 * T + 1.11113 * T * T) / 3600.0;
     double xe, ye, ze;
@@ -259,16 +290,9 @@ void ComputeAscMc(double jd_utc, double lat_deg, double lon_deg, double& out_asc
     double eps = (23.4392911 - 0.013004167 * T) * kDeg2Rad;
     double phi = lat_deg * kDeg2Rad;
 
-    double mc = std::atan2(std::sin(lst), std::cos(lst) * std::cos(eps)) * kRad2Deg;
-    out_mc = Norm360(mc);
-
-    double y_asc = -std::cos(lst);
-    double x_asc = std::sin(lst) * std::cos(eps) + std::tan(phi) * std::sin(eps);
-    double asc = std::atan2(y_asc, x_asc) * kRad2Deg;
-    // 确保 Asc 位于东方地平线（MC 前方约 30°~150°）
-    double diff_mc = Norm360(asc - out_mc);
-    if (diff_mc > 180.0) asc = Norm360(asc + 180.0);
-    out_asc = Norm360(asc);
+    out_mc = Norm360(std::atan2(std::sin(lst), std::cos(lst) * std::cos(eps)) * kRad2Deg);
+    out_asc = Norm360(std::atan2(std::cos(lst),
+                                 -(std::sin(lst) * std::cos(eps) + std::tan(phi) * std::sin(eps))) * kRad2Deg);
 }
 
 bool ParseBirthDateTime(const std::string& s, int& y, int& m, int& d, int& hh, int& mm, bool& has_time) {
@@ -315,7 +339,6 @@ ComputedNatal ComputeNatal(const BirthProfile& profile) {
     }
     res.valid = true;
 
-    // 默认按北京时间 (UTC+8) 转为 UTC
     double hour_utc = static_cast<double>(hh) + static_cast<double>(mm) / 60.0 - 8.0;
     double jd_utc = JulianDayUtc(y, m, d, hour_utc);
     double lon_next[kPlanetCount];
@@ -335,9 +358,8 @@ ComputedNatal ComputeNatal(const BirthProfile& profile) {
         res.has_angles = true;
     }
 
-    // 整理用于行运比对的本命核心点位
     for (int p = kSun; p <= kSaturn; ++p) {
-        if (p == kMoon && !res.has_time) continue;  // 无出生时辰不拿误差大的月亮做紧相位
+        if (p == kMoon && !res.has_time) continue;
         std::string pname = std::string("本命") + kPlanetShort[p] + "(" + FormatShortDeg(res.lon[p]) + ")";
         res.points.push_back({pname, res.lon[p]});
     }
@@ -359,10 +381,10 @@ ComputedNatal ComputeNatal(const BirthProfile& profile) {
     return res;
 }
 
-bool GetCurrentBeijingDate(int& y, int& m, int& d) {
+bool GetCurrentBeijingDateOffset(int day_offset, int& y, int& m, int& d) {
     std::time_t now = std::time(nullptr);
     if (now < 1700000000) return false;
-    std::time_t bj = now + 8 * 3600;
+    std::time_t bj = now + 8 * 3600 + static_cast<std::time_t>(day_offset) * 86400;
     struct tm tmbuf;
     gmtime_r(&bj, &tmbuf);
     y = tmbuf.tm_year + 1900;
@@ -402,7 +424,7 @@ std::string GetNatalSummary(const BirthProfile& profile) {
     } else if (!natal.has_time) {
         out += "提示：未提供精确出生时刻，不含上升/天顶，月亮按中午12:00估算（误差约±6°）。\n";
     } else {
-        out += "提示：未提供出生地点，不含上升/天顶，十大行星位置精确。\n";
+        out += "提示：未匹配到出生地经纬度，不含上升/天顶，十大行星位置精确。\n";
     }
     out += "星位：";
     for (int i = 0; i < kPlanetCount; ++i) {
@@ -416,24 +438,38 @@ std::string GetNatalSummary(const BirthProfile& profile) {
 
 std::string GetDailyTransit(const std::string& date_str, const BirthProfile& profile) {
     int y = 0, m = 0, d = 0;
-    if (!date_str.empty()) {
-        if (std::sscanf(date_str.c_str(), "%d-%d-%d", &y, &m, &d) != 3 &&
-            std::sscanf(date_str.c_str(), "%d/%d/%d", &y, &m, &d) != 3) {
-            return "日期格式无效，请使用 YYYY-MM-DD 格式。";
+    if (date_str.empty() || date_str == "today" || date_str == "今天") {
+        if (!GetCurrentBeijingDateOffset(0, y, m, d)) {
+            return "设备尚未完成网络对时，请告知具体日期（YYYY-MM-DD）。";
         }
-    } else if (!GetCurrentBeijingDate(y, m, d)) {
-        return "设备尚未完成网络对时，请告知具体日期（YYYY-MM-DD）。";
+    } else if (date_str == "tomorrow" || date_str == "明天") {
+        if (!GetCurrentBeijingDateOffset(1, y, m, d)) {
+            return "设备尚未完成网络对时，请告知具体日期（YYYY-MM-DD）。";
+        }
+    } else if (date_str == "yesterday" || date_str == "昨天") {
+        if (!GetCurrentBeijingDateOffset(-1, y, m, d)) {
+            return "设备尚未完成网络对时，请告知具体日期（YYYY-MM-DD）。";
+        }
+    } else if (std::sscanf(date_str.c_str(), "%d-%d-%d", &y, &m, &d) != 3 &&
+               std::sscanf(date_str.c_str(), "%d/%d/%d", &y, &m, &d) != 3) {
+        return "日期格式无效，请使用 YYYY-MM-DD 格式。";
     }
+
     if (y < 1900 || y > 2050 || m < 1 || m > 12 || d < 1 || d > DaysInMonth(y, m)) {
         return "日期超出有效范围（支持 1900-2050 年）。";
     }
 
+    // 北京时间 12:00 = UTC 04:00；00:00 = jd_noon - 0.5；24:00 = jd_noon + 0.5
     double jd_noon = JulianDayUtc(y, m, d, 4.0);
-    double lon[kPlanetCount], lon_next[kPlanetCount], lon_start[kPlanetCount], lon_end[kPlanetCount];
+    double lon[kPlanetCount], lon_start[kPlanetCount], lon_end[kPlanetCount];
     ComputePositionsJD(jd_noon, lon);
-    ComputePositionsJD(jd_noon + 0.5, lon_next);
     ComputePositionsJD(jd_noon - 0.5, lon_start);
     ComputePositionsJD(jd_noon + 0.5, lon_end);
+
+    bool is_rx[kPlanetCount] = {};
+    for (int i = kMercury; i <= kPluto; ++i) {
+        is_rx[i] = AngleDiff(lon_end[i], lon[i]) < 0.0;
+    }
 
     char header[128];
     std::snprintf(header, sizeof(header), "【%04d-%02d-%02d 北京时间12:00 实时行运星历】\n", y, m, d);
@@ -444,9 +480,7 @@ std::string GetDailyTransit(const std::string& date_str, const BirthProfile& pro
         if (i > 0) out += " ";
         out += kPlanetShort[i];
         out += FormatShortDeg(lon[i]);
-        if (i >= kMercury && i <= kPluto && AngleDiff(lon_next[i], lon[i]) < 0.0) {
-            out += "R";
-        }
+        if (is_rx[i]) out += "R";
     }
     out += "\n";
 
@@ -480,8 +514,9 @@ std::string GetDailyTransit(const std::string& date_str, const BirthProfile& pro
             std::string text;
         };
         std::vector<Hit> hits;
-        for (int p = kSun; p <= kSaturn; ++p) {
-            double max_orb = (p == kMoon) ? 3.5 : (p <= kMars ? 2.5 : 2.0);
+        // 包含全部十大行星（外行星天/海/冥采用1.5°紧容许度）
+        for (int p = kSun; p <= kPluto; ++p) {
+            double max_orb = (p == kMoon) ? 3.5 : (p <= kMars ? 2.5 : (p <= kSaturn ? 2.0 : 1.5));
             for (const auto& np : natal.points) {
                 double sep = std::fabs(AngleDiff(lon[p], np.lon));
                 for (const auto& asp : kAspects) {
@@ -489,8 +524,8 @@ std::string GetDailyTransit(const std::string& date_str, const BirthProfile& pro
                     if (orb <= max_orb) {
                         int orb10 = static_cast<int>(std::round(orb * 10.0));
                         std::string item = std::string("行运") + kPlanetShort[p] + FormatShortDeg(lon[p]) +
-                                           " " + asp.name + " " + np.name + "(差" +
-                                           std::to_string(orb10 / 10) + "." + std::to_string(orb10 % 10) + "°)";
+                                           (is_rx[p] ? "R" : "") + " " + asp.name + " " + np.name +
+                                           "(差" + std::to_string(orb10 / 10) + "." + std::to_string(orb10 % 10) + "°)";
                         hits.push_back({orb, std::move(item)});
                         break;
                     }
@@ -513,14 +548,23 @@ std::string GetDailyTransit(const std::string& date_str, const BirthProfile& pro
 
 std::string GetMonthlyTransit(const std::string& ym_str, const BirthProfile& profile) {
     int y = 0, m = 0, dummy_d = 0;
-    if (!ym_str.empty()) {
-        if (std::sscanf(ym_str.c_str(), "%d-%d-%d", &y, &m, &dummy_d) < 2 &&
-            std::sscanf(ym_str.c_str(), "%d/%d/%d", &y, &m, &dummy_d) < 2) {
-            return "月份格式无效，请使用 YYYY-MM 格式。";
+    if (ym_str.empty() || ym_str == "this_month" || ym_str == "本月") {
+        if (!GetCurrentBeijingDateOffset(0, y, m, dummy_d)) {
+            return "设备尚未完成网络对时，请告知具体月份（YYYY-MM）。";
         }
-    } else if (!GetCurrentBeijingDate(y, m, dummy_d)) {
-        return "设备尚未完成网络对时，请告知具体月份（YYYY-MM）。";
+    } else if (ym_str == "next_month" || ym_str == "下个月" || ym_str == "下月") {
+        if (!GetCurrentBeijingDateOffset(0, y, m, dummy_d)) {
+            return "设备尚未完成网络对时，请告知具体月份（YYYY-MM）。";
+        }
+        if (++m > 12) {
+            m = 1;
+            ++y;
+        }
+    } else if (std::sscanf(ym_str.c_str(), "%d-%d-%d", &y, &m, &dummy_d) < 2 &&
+               std::sscanf(ym_str.c_str(), "%d/%d/%d", &y, &m, &dummy_d) < 2) {
+        return "月份格式无效，请使用 YYYY-MM 格式。";
     }
+
     if (y < 1900 || y > 2050 || m < 1 || m > 12) {
         return "月份超出有效范围（支持 1900-2050 年）。";
     }
@@ -605,13 +649,13 @@ std::string GetMonthlyTransit(const std::string& ym_str, const BirthProfile& pro
         ComputePositionsJD(JulianDayUtc(y, m, 15, 4.0), mid);
         std::string natal_focus;
         int hit_cnt = 0;
-        for (int p : {kVenus, kMars, kJupiter, kSaturn}) {
-            double max_orb = (p <= kMars) ? 3.5 : 2.5;
+        for (int p : {kVenus, kMars, kJupiter, kSaturn, kUranus, kNeptune, kPluto}) {
+            double max_orb = (p <= kMars) ? 3.5 : (p <= kSaturn ? 2.5 : 1.8);
             for (const auto& np : natal.points) {
                 double sep = std::fabs(AngleDiff(mid[p], np.lon));
                 for (const auto& asp : kAspects) {
                     double orb = std::fabs(sep - asp.angle);
-                    if (orb <= max_orb && hit_cnt < 6) {
+                    if (orb <= max_orb && hit_cnt < 8) {
                         if (hit_cnt > 0) natal_focus += "；";
                         natal_focus += std::string(kPlanetShort[p]) + "(" + FormatShortDeg(mid[p]) +
                                        ")" + asp.name + np.name;

@@ -783,7 +783,7 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
         if (auto opened = probe->Open("GET", audio_url); opened) {
             auto st = probe->GetStatusCode();
             if (st) {
-                if (*st == 206) {
+                if (*st == 206 || *st == 302 || *st == 301) {
                     res = ProbeResult::kOk;
                 } else if (*st == 200) {
                     size_t len = probe->GetBodyLength();

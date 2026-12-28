@@ -149,17 +149,12 @@ bool SdNovelManager::InitSdCard() {
     };
 
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
-    // 彩屏占用 SPI2_HOST，SD 卡使用独立的 SPI3_HOST 避免总线冲突
-    host.slot = SPI3_HOST;
+    // 彩屏占用的是 SPI3_HOST，SD 卡必须使用空闲的 SPI2_HOST
+    host.slot = SPI2_HOST;
     host.max_freq_khz = 4000;
 
-    static bool spi3_bus_inited = false;
-    if (!spi3_bus_inited) {
-        gpio_set_pull_mode(SD_PIN_CS, GPIO_PULLUP_ONLY);
-        gpio_set_pull_mode(SD_PIN_MOSI, GPIO_PULLUP_ONLY);
-        gpio_set_pull_mode(SD_PIN_MISO, GPIO_PULLUP_ONLY);
-        gpio_set_pull_mode(SD_PIN_SCK, GPIO_PULLUP_ONLY);
-
+    static bool spi2_bus_inited = false;
+    if (!spi2_bus_inited) {
         spi_bus_config_t bus_cfg = {};
         bus_cfg.mosi_io_num = SD_PIN_MOSI;
         bus_cfg.miso_io_num = SD_PIN_MISO;
@@ -170,11 +165,18 @@ bool SdNovelManager::InitSdCard() {
 
         esp_err_t init_ret = spi_bus_initialize((spi_host_device_t)host.slot, &bus_cfg, SPI_DMA_CH_AUTO);
         if (init_ret != ESP_OK && init_ret != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(TAG, "SPI3 bus init failed: %s", esp_err_to_name(init_ret));
+            ESP_LOGW(TAG, "SPI2 bus init failed: %s", esp_err_to_name(init_ret));
             return false;
         }
-        spi3_bus_inited = true;
+        // 必须在 spi_bus_initialize 之后开启内部上拉，否则会被驱动重置（裸 3.3V 卡槽无外置上拉电阻）
+        gpio_set_pull_mode(SD_PIN_MISO, GPIO_PULLUP_ONLY);
+        gpio_set_pull_mode(SD_PIN_MOSI, GPIO_PULLUP_ONLY);
+        gpio_set_pull_mode(SD_PIN_SCK, GPIO_PULLUP_ONLY);
+        spi2_bus_inited = true;
     }
+
+    ESP_LOGI(TAG, "Mounting SD on SPI2 (CS=%d MOSI=%d SCK=%d MISO=%d), MISO idle=%d",
+             SD_PIN_CS, SD_PIN_MOSI, SD_PIN_SCK, SD_PIN_MISO, gpio_get_level(SD_PIN_MISO));
 
     sdspi_device_config_t slot_config = SDSPI_DEVICE_CONFIG_DEFAULT();
     slot_config.gpio_cs = SD_PIN_CS;

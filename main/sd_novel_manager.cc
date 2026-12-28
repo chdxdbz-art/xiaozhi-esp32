@@ -19,10 +19,10 @@ static const char* TAG = "SdNovel";
 static const char* MOUNT_POINT = "/sdcard";
 
 // 引脚分配：避开麦克风(4/5/6)、功放(7/15/16)、2.4寸彩屏(21/40/41/42/45/47)
-#define SD_PIN_CS   GPIO_NUM_10
-#define SD_PIN_MOSI GPIO_NUM_11
-#define SD_PIN_SCK  GPIO_NUM_12
-#define SD_PIN_MISO GPIO_NUM_13
+#define SD_PIN_CS   GPIO_NUM_11
+#define SD_PIN_MOSI GPIO_NUM_12
+#define SD_PIN_SCK  GPIO_NUM_13
+#define SD_PIN_MISO GPIO_NUM_14
 
 static const char* UPLOAD_HTML = R"rawliteral(
 <!DOCTYPE html>

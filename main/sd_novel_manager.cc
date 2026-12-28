@@ -1,5 +1,6 @@
 #include "sd_novel_manager.h"
 #include "music_player.h"
+#include "stock_assistant.h"
 #include <esp_log.h>
 #include <esp_vfs_fat.h>
 #include <sdmmc_cmd.h>
@@ -36,10 +37,13 @@ static const char* UPLOAD_HTML = R"rawliteral(
     .card{background:#fff;border-radius:10px;padding:16px;margin-bottom:16px;box-shadow:0 2px 8px rgba(0,0,0,.06)}
     h3{margin:0 0 10px;font-size:16px}
     p{margin:6px 0;font-size:13px;color:#666}
-    button{background:#1976d2;color:#fff;border:none;border-radius:6px;padding:8px 16px;cursor:pointer;font-size:14px}
+    button{background:#1976d2;color:#fff;border:none;border-radius:6px;padding:8px 16px;cursor:pointer;font-size:14px;margin-right:6px}
     button:active{opacity:.85}
-    .del{background:#e53935;padding:4px 10px;font-size:13px;margin-left:8px}
+    .sec{background:#455a64}
+    .del{background:#e53935;padding:4px 10px;font-size:13px;margin-left:8px;margin-right:0}
     .row{display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px solid #eee}
+    input[type=text]{width:100%;box-sizing:border-box;margin:8px 0;padding:8px;border:1px solid #ddd;border-radius:6px;font-size:14px}
+    label.chk{display:flex;align-items:center;gap:6px;font-size:13px;color:#333;margin:10px 0 6px}
   </style>
 </head>
 <body>
@@ -60,7 +64,17 @@ static const char* UPLOAD_HTML = R"rawliteral(
   </div>
 
   <div class="card">
-    <h3>3. SD 卡文件管理</h3>
+    <h3>3. 股票量化副屏（电脑端地址）</h3>
+    <p>填 <code>finance_server1.py</code> 地址（留空保存恢复默认 <code>http://192.168.1.3:8080</code>）：</p>
+    <input type="text" id="stock_url" placeholder="http://192.168.1.3:8080">
+    <button onclick="saveStockUrl()">保存地址</button>
+    <button class="sec" onclick="testStock()">测试连通</button>
+    <label class="chk"><input type="checkbox" id="stock_mute" onchange="saveStockMute()"> 静音测试预警（TEST 级别不弹窗播报）</label>
+    <p id="stock_status"></p>
+  </div>
+
+  <div class="card">
+    <h3>4. SD 卡文件管理</h3>
     <button onclick="loadFiles()" style="margin-bottom:10px">刷新列表</button>
     <div id="flist" style="font-size:14px;color:#333">加载中...</div>
   </div>
@@ -95,6 +109,43 @@ async function saveApi() {
   } catch (e) { st.textContent = '请求失败'; }
 }
 
+async function loadStock() {
+  try {
+    const res = await fetch('/api/stock_status');
+    if (!res.ok) return;
+    const d = await res.json();
+    document.getElementById('stock_url').value = d.server_url || '';
+    document.getElementById('stock_mute').checked = !!d.mute_test;
+    const st = document.getElementById('stock_status');
+    st.textContent = d.online ? ('状态：在线 ✓' + (d.last_alert ? (' | 最近预警：' + d.last_alert) : ''))
+                              : '状态：电脑行情端未连接（可先保存地址，电脑启动后再测）';
+  } catch (e) {}
+}
+
+async function saveStockUrl() {
+  const st = document.getElementById('stock_status');
+  const val = document.getElementById('stock_url').value.trim();
+  st.textContent = '保存中...';
+  try {
+    const res = await fetch('/api/stock_url', { method: 'POST', body: val });
+    st.textContent = res.ok ? '地址已保存并立即生效！' : '保存失败';
+    if (res.ok) loadStock();
+  } catch (e) { st.textContent = '请求失败'; }
+}
+
+async function testStock() {
+  document.getElementById('stock_status').textContent = '正在探活...';
+  await loadStock();
+}
+
+async function saveStockMute() {
+  const checked = document.getElementById('stock_mute').checked;
+  try {
+    await fetch('/api/stock_mute', { method: 'POST', body: checked ? '1' : '0' });
+    loadStock();
+  } catch (e) {}
+}
+
 async function loadFiles() {
   const el = document.getElementById('flist');
   el.textContent = '加载中...';
@@ -116,7 +167,7 @@ async function delFile(encodedName) {
   if (res.ok) loadFiles(); else alert('删除失败');
 }
 
-window.addEventListener('load', () => { loadApi(); loadFiles(); });
+window.addEventListener('load', () => { loadApi(); loadStock(); loadFiles(); });
 </script>
 </body>
 </html>
@@ -137,6 +188,22 @@ static std::string UrlDecode(const char* src) {
         }
     }
     return out;
+}
+
+static std::string ReadReqBody(httpd_req_t* req, size_t max_len) {
+    size_t len = std::min<size_t>(req->content_len > 0 ? static_cast<size_t>(req->content_len) : 0, max_len);
+    std::string body(len, '\0');
+    size_t total = 0;
+    while (total < len) {
+        int recv_len = httpd_req_recv(req, &body[total], len - total);
+        if (recv_len <= 0) {
+            if (recv_len == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            return "";
+        }
+        total += static_cast<size_t>(recv_len);
+    }
+    body.resize(total);
+    return body;
 }
 
 bool SdNovelManager::InitSdCard() {
@@ -250,24 +317,61 @@ static esp_err_t music_api_get_handler(httpd_req_t* req) {
 }
 
 static esp_err_t music_api_post_handler(httpd_req_t* req) {
-    size_t len = std::min<size_t>(req->content_len, 1024);
-    std::string url(len, '\0');
-    size_t total = 0;
-    while (total < len) {
-        int recv_len = httpd_req_recv(req, &url[total], len - total);
-        if (recv_len <= 0) {
-            if (recv_len == HTTPD_SOCK_ERR_TIMEOUT) continue;
-            httpd_resp_send_500(req);
-            return ESP_FAIL;
-        }
-        total += static_cast<size_t>(recv_len);
-    }
-    url.resize(total);
+    std::string url = ReadReqBody(req, 1024);
     while (!url.empty() && (url.back() == '\r' || url.back() == '\n' || url.back() == ' ')) {
         url.pop_back();
     }
     MusicPlayer::GetInstance().SetApiUrl(url);
     httpd_resp_sendstr(req, "OK");
+    return ESP_OK;
+}
+
+static esp_err_t stock_alert_post_handler(httpd_req_t* req) {
+    std::string body = ReadReqBody(req, 2048);
+    if (body.empty()) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Empty body");
+        return ESP_FAIL;
+    }
+    std::string reply;
+    bool ok = StockAssistant::GetInstance().HandlePushAlertJson(body, reply);
+    (void)ok;
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_sendstr(req, reply.c_str());
+    return ESP_OK;
+}
+
+static esp_err_t stock_url_get_handler(httpd_req_t* req) {
+    std::string url = StockAssistant::GetInstance().GetServerUrl();
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_sendstr(req, url.c_str());
+    return ESP_OK;
+}
+
+static esp_err_t stock_url_post_handler(httpd_req_t* req) {
+    std::string url = ReadReqBody(req, 256);
+    StockAssistant::GetInstance().SetServerUrl(url);
+    httpd_resp_sendstr(req, "OK");
+    return ESP_OK;
+}
+
+static esp_err_t stock_status_get_handler(httpd_req_t* req) {
+    std::string status_json = StockAssistant::GetInstance().GetStatusJson();
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_sendstr(req, status_json.c_str());
+    return ESP_OK;
+}
+
+static esp_err_t stock_mute_get_handler(httpd_req_t* req) {
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_sendstr(req, StockAssistant::GetInstance().IsTestMuted() ? "1" : "0");
+    return ESP_OK;
+}
+
+static esp_err_t stock_mute_post_handler(httpd_req_t* req) {
+    std::string val = ReadReqBody(req, 16);
+    bool muted = (!val.empty() && (val[0] == '1' || val[0] == 't' || val[0] == 'T'));
+    StockAssistant::GetInstance().SetTestMuted(muted);
+    httpd_resp_sendstr(req, muted ? "1" : "0");
     return ESP_OK;
 }
 
@@ -298,14 +402,7 @@ static esp_err_t delete_post_handler(httpd_req_t* req) {
         httpd_resp_send_500(req);
         return ESP_FAIL;
     }
-    size_t len = std::min<size_t>(req->content_len, 255);
-    std::string name(len, '\0');
-    int recv_len = httpd_req_recv(req, &name[0], len);
-    if (recv_len <= 0) {
-        httpd_resp_send_500(req);
-        return ESP_FAIL;
-    }
-    name.resize(recv_len);
+    std::string name = ReadReqBody(req, 255);
     if (name.empty() || name.find('/') != std::string::npos || name.find("..") != std::string::npos) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid filename");
         return ESP_FAIL;
@@ -324,6 +421,8 @@ bool SdNovelManager::StartWebServer() {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
     config.stack_size = 8192;
+    // 默认仅支持 8 个路由，新增股票推送与管理接口后必须扩容
+    config.max_uri_handlers = 16;
 
     if (httpd_start(&server_, &config) != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start web server");
@@ -336,18 +435,29 @@ bool SdNovelManager::StartWebServer() {
     httpd_register_uri_handler(server_, &upload_uri);
 
     httpd_uri_t music_api_get = { .uri = "/api/music_api", .method = HTTP_GET, .handler = music_api_get_handler, .user_ctx = nullptr };
-    httpd_register_uri_handler(server_, &music_api_get);
-
     httpd_uri_t music_api_post = { .uri = "/api/music_api", .method = HTTP_POST, .handler = music_api_post_handler, .user_ctx = nullptr };
+    httpd_register_uri_handler(server_, &music_api_get);
     httpd_register_uri_handler(server_, &music_api_post);
 
-    httpd_uri_t files_uri = { .uri = "/api/files", .method = HTTP_GET, .handler = files_get_handler, .user_ctx = nullptr };
-    httpd_register_uri_handler(server_, &files_uri);
+    httpd_uri_t stock_alert_post = { .uri = "/api/stock_alert", .method = HTTP_POST, .handler = stock_alert_post_handler, .user_ctx = nullptr };
+    httpd_uri_t stock_url_get = { .uri = "/api/stock_url", .method = HTTP_GET, .handler = stock_url_get_handler, .user_ctx = nullptr };
+    httpd_uri_t stock_url_post = { .uri = "/api/stock_url", .method = HTTP_POST, .handler = stock_url_post_handler, .user_ctx = nullptr };
+    httpd_uri_t stock_status_get = { .uri = "/api/stock_status", .method = HTTP_GET, .handler = stock_status_get_handler, .user_ctx = nullptr };
+    httpd_uri_t stock_mute_get = { .uri = "/api/stock_mute", .method = HTTP_GET, .handler = stock_mute_get_handler, .user_ctx = nullptr };
+    httpd_uri_t stock_mute_post = { .uri = "/api/stock_mute", .method = HTTP_POST, .handler = stock_mute_post_handler, .user_ctx = nullptr };
+    httpd_register_uri_handler(server_, &stock_alert_post);
+    httpd_register_uri_handler(server_, &stock_url_get);
+    httpd_register_uri_handler(server_, &stock_url_post);
+    httpd_register_uri_handler(server_, &stock_status_get);
+    httpd_register_uri_handler(server_, &stock_mute_get);
+    httpd_register_uri_handler(server_, &stock_mute_post);
 
+    httpd_uri_t files_uri = { .uri = "/api/files", .method = HTTP_GET, .handler = files_get_handler, .user_ctx = nullptr };
     httpd_uri_t delete_uri = { .uri = "/api/delete", .method = HTTP_POST, .handler = delete_post_handler, .user_ctx = nullptr };
+    httpd_register_uri_handler(server_, &files_uri);
     httpd_register_uri_handler(server_, &delete_uri);
 
-    ESP_LOGI(TAG, "Novel Wi-Fi web uploader started on port 80");
+    ESP_LOGI(TAG, "Novel/Music/Stock web server started on port 80");
     return true;
 }
 

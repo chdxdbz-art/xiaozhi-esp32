@@ -18,7 +18,7 @@
 static const char* TAG = "SdNovel";
 static const char* MOUNT_POINT = "/sdcard";
 
-// 引脚分配：避开麦克风(4/5/6)、功放(7/15/16)、2.4寸彩屏(21/40/41/42/45/47)
+// 引脚分配：避开麦克风(4/5/6)、功放(7/15/16)、2.4寸彩屏(21/40/41/42/45/47)、灯(18)
 #define SD_PIN_CS   GPIO_NUM_11
 #define SD_PIN_MOSI GPIO_NUM_12
 #define SD_PIN_SCK  GPIO_NUM_13
@@ -54,7 +54,7 @@ static const char* UPLOAD_HTML = R"rawliteral(
     <h3>2. 自定义在线音乐源（按顺序接力搜索）</h3>
     <p>每行填一个接口模板（用 <code>%s</code> 代表歌名，留空保存可恢复默认）：</p>
     <textarea id="api" rows="4" style="width:100%;box-sizing:border-box;margin:8px 0;padding:8px;border:1px solid #ddd;border-radius:6px"
-      placeholder="http://192.168.1.5:5000/music?word=%s&choose=1&#10;https://api.vkeys.cn/v2/music/netease?word=%s&choose=1&quality=4&#10;https://api.vkeys.cn/v2/music/tencent?word=%s&choose=1&quality=4"></textarea>
+      placeholder="留空保存即自动使用默认顺序：&#10;1. 电脑端 http://192.168.1.3:5000/music?word=%s&choose=1&#10;2. 网易云（官方公开源 + vkeys）&#10;3. 酷我聚合源"></textarea>
     <button onclick="saveApi()">保存音乐源</button>
     <p id="api_status"></p>
   </div>
@@ -148,12 +148,14 @@ bool SdNovelManager::InitSdCard() {
         .allocation_unit_size = 16 * 1024
     };
 
-sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+    sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+    // 彩屏占用 SPI2_HOST，SD 卡使用独立的 SPI3_HOST 避免总线冲突
     host.slot = SPI3_HOST;
     host.max_freq_khz = 4000;
 
-    static bool spi2_bus_inited = false;
-    if (!spi2_bus_inited) {
+    static bool spi3_bus_inited = false;
+    if (!spi3_bus_inited) {
+        gpio_set_pull_mode(SD_PIN_CS, GPIO_PULLUP_ONLY);
         gpio_set_pull_mode(SD_PIN_MOSI, GPIO_PULLUP_ONLY);
         gpio_set_pull_mode(SD_PIN_MISO, GPIO_PULLUP_ONLY);
         gpio_set_pull_mode(SD_PIN_SCK, GPIO_PULLUP_ONLY);
@@ -164,14 +166,14 @@ sdmmc_host_t host = SDSPI_HOST_DEFAULT();
         bus_cfg.sclk_io_num = SD_PIN_SCK;
         bus_cfg.quadwp_io_num = -1;
         bus_cfg.quadhd_io_num = -1;
-        bus_cfg.max_transfer_sz = 4000;
+        bus_cfg.max_transfer_sz = 4096;
 
         esp_err_t init_ret = spi_bus_initialize((spi_host_device_t)host.slot, &bus_cfg, SPI_DMA_CH_AUTO);
         if (init_ret != ESP_OK && init_ret != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(TAG, "SPI2 bus init failed: %s", esp_err_to_name(init_ret));
+            ESP_LOGW(TAG, "SPI3 bus init failed: %s", esp_err_to_name(init_ret));
             return false;
         }
-        spi2_bus_inited = true;
+        spi3_bus_inited = true;
     }
 
     sdspi_device_config_t slot_config = SDSPI_DEVICE_CONFIG_DEFAULT();
@@ -202,7 +204,7 @@ static esp_err_t upload_post_handler(httpd_req_t* req) {
         return ESP_FAIL;
     }
 
-char query[384] = {0};
+    char query[384] = {0};
     char raw_name[320] = "novel.txt";
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
         httpd_query_key_value(query, "name", raw_name, sizeof(raw_name));
@@ -330,9 +332,10 @@ bool SdNovelManager::StartWebServer() {
     httpd_uri_t upload_uri = { .uri = "/upload", .method = HTTP_POST, .handler = upload_post_handler, .user_ctx = nullptr };
     httpd_register_uri_handler(server_, &index_uri);
     httpd_register_uri_handler(server_, &upload_uri);
+
     httpd_uri_t music_api_get = { .uri = "/api/music_api", .method = HTTP_GET, .handler = music_api_get_handler, .user_ctx = nullptr };
     httpd_register_uri_handler(server_, &music_api_get);
-  
+
     httpd_uri_t music_api_post = { .uri = "/api/music_api", .method = HTTP_POST, .handler = music_api_post_handler, .user_ctx = nullptr };
     httpd_register_uri_handler(server_, &music_api_post);
 
@@ -341,10 +344,9 @@ bool SdNovelManager::StartWebServer() {
 
     httpd_uri_t delete_uri = { .uri = "/api/delete", .method = HTTP_POST, .handler = delete_post_handler, .user_ctx = nullptr };
     httpd_register_uri_handler(server_, &delete_uri);
-   
+
     ESP_LOGI(TAG, "Novel Wi-Fi web uploader started on port 80");
     return true;
-
 }
 
 std::string SdNovelManager::ListNovels() {

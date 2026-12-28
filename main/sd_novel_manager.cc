@@ -149,7 +149,7 @@ bool SdNovelManager::InitSdCard() {
     };
 
 sdmmc_host_t host = SDSPI_HOST_DEFAULT();
-    host.slot = SPI2_HOST;
+    host.slot = SPI3_HOST;
     host.max_freq_khz = 4000;
 
     static bool spi2_bus_inited = false;

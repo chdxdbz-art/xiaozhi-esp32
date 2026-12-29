@@ -17,7 +17,6 @@
 
 #include "application.h"
 #include "board.h"
-#include "stock_assistant.h"
 
 #define TAG "MCP"
 

@@ -1654,7 +1654,7 @@ bool MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
     constexpr size_t kMusicEmotionCount = sizeof(kMusicEmotions) / sizeof(kMusicEmotions[0]);
     size_t cur_emo_idx = 0;
     int64_t last_emo_switch_us = esp_timer_get_time();
-    bool animate_music_emoji = (!g_current_has_cover.load() && lyrics.empty() &&
+    bool animate_music_emoji = (!g_current_has_cover.load() &&
                                 !AlarmManager::GetInstance().IsRinging());
 
     while (!stop_requested_.load()) {

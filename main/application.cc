@@ -10,6 +10,7 @@
 #include "settings.h"
 #include "sd_novel_manager.h"
 #include "music_player.h"
+#include "stock_assistant.h"
 #include "alarm_manager.h"
 #include "system_info.h"
 #include "text_glyph_payload.h"
@@ -197,6 +198,59 @@ void Application::Initialize() {
     // Add MCP common tools (only once during initialization)
     auto& mcp_server = McpServer::GetInstance();
     mcp_server.AddCommonTools();
+    // 1. 股票全景看板（读）：market / picks / pool / account / alerts
+    mcp_server.AddTool(
+        "self.stock.overview",
+        "查询A股量化全景看板并在彩屏显示卡片。view 可选："
+        "market(大盘宏观与仓位)、picks(当日超短龙虎榜与中长线波段)、"
+        "pool(双池实时涨跌排行)、account(总资产持仓与止损止盈距离)、alerts(今日预警流水)。",
+        PropertyList({
+            Property("view", kPropertyTypeString, std::string("market")),
+            Property("page", kPropertyTypeInteger, 1, 1, 20),
+        }),
+        [](const PropertyList& properties) -> ReturnValue {
+            auto view = properties["view"].value<std::string>();
+            int page = properties["page"].value<int>();
+            return StockAssistant::GetInstance().QueryOverview(view, page);
+        });
+
+    // 2. 单股深查 / 池外快查（读）
+    mcp_server.AddTool(
+        "self.stock.inspect",
+        "查询任意A股行情、趋势、持仓风险与策略信号并在彩屏显示卡片。"
+        "stock 填名称或代码；detail 默认 quick（池内深查/池外快查），"
+        "只有用户明确要求用某策略测算时才传 strategy。",
+        PropertyList({
+            Property("stock", kPropertyTypeString),
+            Property("detail", kPropertyTypeString, std::string("quick")),
+            Property("strategy", kPropertyTypeString, std::string("")),
+        }),
+        [](const PropertyList& properties) -> ReturnValue {
+            auto stock = properties["stock"].value<std::string>();
+            auto detail = properties["detail"].value<std::string>();
+            auto strategy = properties["strategy"].value<std::string>();
+            return StockAssistant::GetInstance().InspectStock(stock, detail, strategy);
+        });
+
+    // 3. 预警与自选管理（写）
+    mcp_server.AddTool(
+        "self.stock.action",
+        "股票预警与自选管理。action 可选："
+        "set_profit_alert(设盈亏提醒，如 param='5%,8%')、"
+        "add_test_watch(加测试策略哨兵)、add_pool(入池，如 param='中线池')、"
+        "ack_alert(确认已读；param 含 mute/静音 可静音测试预警，含 unmute/恢复 可取消)、"
+        "clear_card(收起彩屏股票卡片)。",
+        PropertyList({
+            Property("action", kPropertyTypeString),
+            Property("stock", kPropertyTypeString, std::string("")),
+            Property("param", kPropertyTypeString, std::string("")),
+        }),
+        [](const PropertyList& properties) -> ReturnValue {
+            auto action = properties["action"].value<std::string>();
+            auto stock = properties["stock"].value<std::string>();
+            auto param = properties["param"].value<std::string>();
+            return StockAssistant::GetInstance().DoAction(action, stock, param);
+        });
     mcp_server.AddUserOnlyTools();
     // Registration is complete here, so this is the only place the whole inventory exists.
     // It is logged because a server that accepts a bounded number of tools drops the rest

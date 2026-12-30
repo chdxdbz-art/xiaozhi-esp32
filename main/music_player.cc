@@ -921,6 +921,162 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
         }
     };
 
+
+    // 网易云播客 / 免费广播剧两步解析（type=1009 搜电台 -> dj/program/byradio 取 mainSong.id -> outer/url 302 校验）
+    auto is_podcast_keyword = [&]() -> bool {
+        std::string low_kw = ToLowerAscii(keyword);
+        return keyword.find("播客") != std::string::npos ||
+               keyword.find("广播剧") != std::string::npos ||
+               keyword.find("电台") != std::string::npos ||
+               keyword.find("有声") != std::string::npos ||
+               keyword.find("评书") != std::string::npos ||
+               keyword.find("相声") != std::string::npos ||
+               low_kw.find("podcast") != std::string::npos;
+    };
+
+    bool podcast_tried = false;
+    auto try_netease_podcast = [&]() -> bool {
+        if (podcast_tried || esp_timer_get_time() > deadline_us) return false;
+        podcast_tried = true;
+
+        std::vector<std::string> search_terms;
+        search_terms.push_back(keyword);
+        std::string stripped = keyword;
+        static const char* const kNoiseWords[] = {"广播剧", "有声书", "播客", "电台", "有声"};
+        for (const char* w : kNoiseWords) {
+            size_t p = stripped.find(w);
+            while (p != std::string::npos) {
+                stripped.erase(p, std::strlen(w));
+                p = stripped.find(w);
+            }
+        }
+        while (!stripped.empty() && stripped.front() == ' ') stripped.erase(stripped.begin());
+        while (!stripped.empty() && stripped.back() == ' ') stripped.pop_back();
+        if (!stripped.empty() && stripped != keyword) {
+            search_terms.push_back(stripped);
+        }
+
+        for (const auto& term : search_terms) {
+            if (esp_timer_get_time() > deadline_us) break;
+            std::string search_url = "http://music.163.com/api/search/get/web?s=" +
+                                     UrlEncode(term) + "&type=1009&limit=4&offset=0";
+            auto http = network->CreateHttp(4);
+            if (!http) return false;
+            http->SetTimeout(2500);
+            http->SetHeader("User-Agent", "Mozilla/5.0");
+            http->SetHeader("Referer", "http://music.163.com/");
+            if (auto opened = http->Open("GET", search_url); !opened) {
+                http->Close();
+                continue;
+            }
+            auto st = http->GetStatusCode();
+            if (!st || *st != 200) {
+                http->Close();
+                continue;
+            }
+            std::string body = http->ReadAll();
+            http->Close();
+
+            cJSON* root = cJSON_Parse(body.c_str());
+            if (!root) continue;
+            cJSON* result = cJSON_GetObjectItem(root, "result");
+            cJSON* radios = cJSON_IsObject(result) ? cJSON_GetObjectItem(result, "djRadios") : nullptr;
+            if (!cJSON_IsArray(radios) || cJSON_GetArraySize(radios) == 0) {
+                cJSON_Delete(root);
+                continue;
+            }
+
+            int r_count = std::min(cJSON_GetArraySize(radios), 3);
+            int ep_offset = (index > 1) ? (index - 1) : 0;
+
+            for (int r = 0; r < r_count; ++r) {
+                if (esp_timer_get_time() > deadline_us) break;
+                cJSON* radio = cJSON_GetArrayItem(radios, r);
+                if (!cJSON_IsObject(radio)) continue;
+                cJSON* price_item = cJSON_GetObjectItem(radio, "price");
+                if (cJSON_IsNumber(price_item) && price_item->valuedouble > 0) continue;
+
+                std::string rid = extract_str(radio, "id");
+                if (rid.empty()) continue;
+                std::string rname = extract_str(radio, "name");
+
+                std::string prog_url = "http://music.163.com/api/dj/program/byradio?radioId=" +
+                                       UrlEncode(rid) + "&limit=3&offset=" +
+                                       std::to_string(ep_offset) + "&asc=false";
+                auto phttp = network->CreateHttp(4);
+                if (!phttp) break;
+                phttp->SetTimeout(2500);
+                phttp->SetHeader("User-Agent", "Mozilla/5.0");
+                phttp->SetHeader("Referer", "http://music.163.com/");
+                if (auto popen = phttp->Open("GET", prog_url); !popen) {
+                    phttp->Close();
+                    continue;
+                }
+                auto pst = phttp->GetStatusCode();
+                if (!pst || *pst != 200) {
+                    phttp->Close();
+                    continue;
+                }
+                std::string pbody = phttp->ReadAll();
+                phttp->Close();
+
+                cJSON* proot = cJSON_Parse(pbody.c_str());
+                if (!proot) continue;
+                cJSON* programs = cJSON_GetObjectItem(proot, "programs");
+                if (cJSON_IsArray(programs)) {
+                    int p_count = std::min(cJSON_GetArraySize(programs), 3);
+                    for (int p = 0; p < p_count; ++p) {
+                        if (esp_timer_get_time() > deadline_us) break;
+                        cJSON* prog = cJSON_GetArrayItem(programs, p);
+                        if (!cJSON_IsObject(prog)) continue;
+                        cJSON* pfee = cJSON_GetObjectItem(prog, "programFeeType");
+                        if (cJSON_IsNumber(pfee) && pfee->valueint > 0) continue;
+
+                        cJSON* main_song = cJSON_GetObjectItem(prog, "mainSong");
+                        if (!cJSON_IsObject(main_song)) continue;
+                        cJSON* sfee = cJSON_GetObjectItem(main_song, "fee");
+                        int fee = cJSON_IsNumber(sfee) ? sfee->valueint : 0;
+                        if (fee == 1 || fee == 4) continue;
+
+                        cJSON* dur_item = cJSON_GetObjectItem(prog, "duration");
+                        if (!cJSON_IsNumber(dur_item)) dur_item = cJSON_GetObjectItem(main_song, "duration");
+                        if (cJSON_IsNumber(dur_item) && dur_item->valuedouble > 0 && dur_item->valuedouble <= 45000.0) {
+                            continue;
+                        }
+
+                        std::string sid = extract_str(main_song, "id");
+                        if (sid.empty()) continue;
+                        std::string candidate_url = "http://music.163.com/song/media/outer/url?id=" + sid + ".mp3";
+                        ProbeResult pr = probe_audio_url(candidate_url);
+                        if (pr != ProbeResult::kOk) continue;
+
+                        std::string pname = extract_str(prog, "name");
+                        std::string candidate_title = pname.empty() ? (rname.empty() ? song_name : rname) : pname;
+                        if (!rname.empty() && candidate_title.find(rname) == std::string::npos) {
+                            candidate_title += " - " + rname;
+                        }
+
+                        out_url = candidate_url;
+                        out_title = candidate_title;
+                        {
+                            std::lock_guard<std::mutex> lock(g_meta_mtx);
+                            g_current_cover_url.clear();
+                            g_current_lrc_raw.clear();
+                        }
+                        cJSON_Delete(proot);
+                        cJSON_Delete(root);
+                        ESP_LOGI(TAG, "Matched NetEase podcast/radio: %s", candidate_title.c_str());
+                        return true;
+                    }
+                }
+                cJSON_Delete(proot);
+            }
+            cJSON_Delete(root);
+        }
+        return false;
+    };
+    const bool prefer_podcast = is_podcast_keyword();
+
     for (size_t i = 0; i < api_list.size(); ++i) {
         if (esp_timer_get_time() > deadline_us) break;
         const std::string& api_tpl = api_list[i];
@@ -951,6 +1107,10 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
                 ESP_LOGI(TAG, "LAN music server offline, skipping in <350ms");
                 continue;
             }
+        }
+
+        if (prefer_podcast && !is_lan_api && !podcast_tried) {
+            if (try_netease_podcast()) return true;
         }
 
         // ---- 分支 1：小智直连网易云官方公开 HTTP 搜索（不经第三方中转，无 TLS 握手耗时）----
@@ -1253,6 +1413,10 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
             g_current_cover_url = fallback_cover;
             g_current_lrc_raw = fallback_lrc;
         }
+        return true;
+    }
+
+    if (!podcast_tried && try_netease_podcast()) {
         return true;
     }
 

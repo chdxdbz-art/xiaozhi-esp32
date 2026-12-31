@@ -970,6 +970,7 @@ void Application::InitializeProtocol() {
                 }
             }
         } else if (strcmp(type->valuestring, "alert") == 0) {
+            SdNovelManager::GetInstance().SetAutoRead(false);
             auto status = cJSON_GetObjectItem(root, "status");
             auto message = cJSON_GetObjectItem(root, "message");
             auto emotion = cJSON_GetObjectItem(root, "emotion");
@@ -1264,13 +1265,14 @@ void Application::HandleWakeWordDetectedEvent() {
         while (audio_service_.PopPacketFromSendQueue())
             ;
 
-        if (state == kDeviceStateListening) {
-            protocol_->SendStartListening(GetDefaultListeningMode());
-            audio_service_.ResetDecoder();
-            audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
-            // Re-enable wake word detection as it was stopped by the detection itself
-            audio_service_.EnableWakeWordDetection(true);
-        } else {
+    if (state == kDeviceStateListening) {
+        protocol_->SendStartListening(GetDefaultListeningMode());
+        audio_service_.EnableVoiceProcessing(true);
+        audio_service_.ResetDecoder();
+        audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+        // Re-enable wake word detection as it was stopped by the detection itself
+        audio_service_.EnableWakeWordDetection(true);
+    } else {
             // Play popup sound and start listening again
             play_popup_on_listening_ = true;
             SetListeningMode(GetDefaultListeningMode());
@@ -1514,7 +1516,7 @@ void Application::StartListeningAudio() {
     if (SdNovelManager::GetInstance().ConsumePendingNextPage()) {
         audio_service_.EnableVoiceProcessing(false);
         audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
-        protocol_->SendWakeWordDetected("请调用 self.novel.next_page 继续朗读下一页");
+        protocol_->SendWakeWordDetected("读下一页");
         return;
     }
 

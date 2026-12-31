@@ -152,13 +152,13 @@ char* DownloadToPsram(const std::string& url, size_t max_bytes, int timeout_ms, 
         // 兼容 Flask / FastAPI 流式 chunked 输出（无 Content-Length 头）
         std::vector<char> chunk_buf;
         chunk_buf.reserve(16384);
-        char tmp[2048];
+        std::vector<char> tmp(2048);
         while (chunk_buf.size() < max_bytes) {
             size_t remain = max_bytes - chunk_buf.size();
-            size_t to_read = std::min(sizeof(tmp), remain);
-            auto r = http->Read(tmp, to_read);
+            size_t to_read = std::min(tmp.size(), remain);
+            auto r = http->Read(tmp.data(), to_read);
             if (!r || *r <= 0) break;
-            chunk_buf.insert(chunk_buf.end(), tmp, tmp + static_cast<size_t>(*r));
+            chunk_buf.insert(chunk_buf.end(), tmp.data(), tmp.data() + static_cast<size_t>(*r));
         }
         total_read = chunk_buf.size();
         if (total_read > 0) {

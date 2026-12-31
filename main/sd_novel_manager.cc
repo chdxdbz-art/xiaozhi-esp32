@@ -48,9 +48,13 @@ static const char* UPLOAD_HTML = R"rawliteral(
 </head>
 <body>
   <div class="card">
-    <h3>1. 上传小说 (.txt) / 歌曲 (.mp3) 到 SD 卡</h3>
-    <input type="file" id="file" accept=".txt,.mp3" style="margin:8px 0;width:100%">
-    <button onclick="uploadFile()">开始上传</button>
+    <h3>1. 批量上传小说 (.txt) / 歌曲 (.mp3) 到 SD 卡</h3>
+    <p>支持一次多选多个文件，自动按顺序排队上传（上传期间请勿刷新页面）：</p>
+    <input type="file" id="file" accept=".txt,.mp3" multiple style="margin:8px 0;width:100%">
+    <button id="up_btn" onclick="uploadFile()">开始上传</button>
+    <div id="up_bar_wrap" style="display:none;background:#e0e0e0;border-radius:4px;height:8px;overflow:hidden;margin:10px 0 4px">
+      <div id="up_bar" style="background:#1976d2;height:100%;width:0%;transition:width .15s"></div>
+    </div>
     <p id="up_status"></p>
   </div>
 
@@ -80,16 +84,66 @@ static const char* UPLOAD_HTML = R"rawliteral(
   </div>
 
 <script>
+function uploadSingleFile(file, onProgress) {
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/upload?name=' + encodeURIComponent(file.name), true);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && e.total > 0) {
+        onProgress(e.loaded / e.total);
+      }
+    };
+    xhr.onload = () => resolve(xhr.status >= 200 && xhr.status < 300);
+    xhr.onerror = () => resolve(false);
+    xhr.ontimeout = () => resolve(false);
+    xhr.send(file);
+  });
+}
+
 async function uploadFile() {
-  const f = document.getElementById('file').files[0];
+  const input = document.getElementById('file');
+  const files = Array.from(input.files || []);
   const st = document.getElementById('up_status');
-  if (!f) { st.textContent = '请先选择文件'; return; }
-  st.textContent = '正在上传 ' + f.name + ' ...';
-  try {
-    const res = await fetch('/upload?name=' + encodeURIComponent(f.name), { method: 'POST', body: f });
-    st.textContent = res.ok ? ('上传成功：' + f.name) : '上传失败，请检查 SD 卡';
-    if (res.ok) loadFiles();
-  } catch (e) { st.textContent = '上传出错'; }
+  const btn = document.getElementById('up_btn');
+  const wrap = document.getElementById('up_bar_wrap');
+  const bar = document.getElementById('up_bar');
+  if (!files.length) { st.textContent = '请先选择至少一个文件'; return; }
+
+  btn.disabled = true;
+  btn.style.opacity = '.6';
+  wrap.style.display = 'block';
+  bar.style.width = '0%';
+
+  let okCount = 0;
+  const failed = [];
+  const total = files.length;
+
+  for (let i = 0; i < total; i++) {
+    const f = files[i];
+    st.textContent = `正在上传 (${i + 1}/${total})：${f.name} ... 0%`;
+    const ok = await uploadSingleFile(f, (ratio) => {
+      const filePct = Math.min(100, Math.round(ratio * 100));
+      const totalPct = Math.min(100, Math.round(((i + ratio) / total) * 100));
+      bar.style.width = totalPct + '%';
+      st.textContent = `正在上传 (${i + 1}/${total})：${f.name} ... ${filePct}%`;
+    });
+    if (ok) {
+      okCount++;
+    } else {
+      failed.push(f.name);
+    }
+    bar.style.width = Math.round(((i + 1) / total) * 100) + '%';
+  }
+
+  btn.disabled = false;
+  btn.style.opacity = '1';
+  if (failed.length === 0) {
+    st.textContent = `全部上传完成：共 ${okCount} 个文件`;
+    input.value = '';
+  } else {
+    st.textContent = `上传结束：成功 ${okCount} 个，失败 ${failed.length} 个（${failed.join('、')}）`;
+  }
+  if (okCount > 0) loadFiles();
 }
 
 async function loadApi() {

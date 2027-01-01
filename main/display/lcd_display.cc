@@ -445,7 +445,6 @@ void LcdDisplay::SetupNovelOverlay(lv_obj_t* screen) {
     lv_obj_set_size(novel_body_label_, width_ - 16, body_h);
     lv_obj_align(novel_body_label_, LV_ALIGN_TOP_LEFT, 8, 4);
     lv_label_set_long_mode(novel_body_label_, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_font(novel_body_label_, text_font, 0);
     lv_obj_set_style_text_align(novel_body_label_, LV_TEXT_ALIGN_LEFT, 0);
     lv_obj_set_style_text_line_space(novel_body_label_, 2, 0);
     lv_obj_set_style_text_color(novel_body_label_, lvgl_theme->text_color(), 0);
@@ -467,7 +466,6 @@ void LcdDisplay::SetupNovelOverlay(lv_obj_t* screen) {
     lv_obj_set_width(novel_footer_label_, ((width_ - 16) * 256) / kFooterScale);
     lv_obj_set_height(novel_footer_label_, text_font->line_height + 2);
     lv_label_set_long_mode(novel_footer_label_, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_font(novel_footer_label_, text_font, 0);
     lv_obj_set_style_text_align(novel_footer_label_, LV_TEXT_ALIGN_LEFT, 0);
     lv_obj_set_style_text_color(novel_footer_label_, NovelFooterColor(current_theme_), 0);
     lv_obj_set_style_transform_pivot_x(novel_footer_label_, 0, 0);

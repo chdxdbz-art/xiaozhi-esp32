@@ -8,6 +8,7 @@
 #include <esp_lcd_panel_ops.h>
 #include <atomic>
 #include <memory>
+#include <string>
 
 #define PREVIEW_IMAGE_DURATION_MS 5000
 
@@ -30,11 +31,18 @@ protected:
     bool emotion_uses_image_ = false;
     lv_obj_t* emoji_box_ = nullptr;
     lv_obj_t* chat_message_label_ = nullptr;
+    lv_obj_t* novel_panel_ = nullptr;
+    lv_obj_t* novel_body_label_ = nullptr;
+    lv_obj_t* novel_divider_ = nullptr;
+    lv_obj_t* novel_footer_label_ = nullptr;
+    std::atomic<bool> novel_page_visible_{false};
     esp_timer_handle_t preview_timer_ = nullptr;
     std::unique_ptr<LvglImage> preview_image_cached_ = nullptr;
     bool hide_subtitle_ = false;  // Control whether to hide chat messages/subtitles
 
     void InitializeLcdThemes();
+    void SetupNovelOverlay(lv_obj_t* screen);
+    void HideNovelPageLocked(bool restore_emoji);
     void ShowEmotion();
     virtual bool Lock(int timeout_ms = 0) override;
     virtual void Unlock() override;
@@ -50,6 +58,9 @@ public:
     virtual void SetChatMessage(const char* role, const char* content) override;
     virtual void RemoveChatMessage(const char* role, const char* content) override;
     virtual void ClearChatMessages() override;
+    virtual void ShowNovelPage(const std::string& footer, const std::string& body) override;
+    virtual void HideNovelPage() override;
+    virtual bool IsNovelPageVisible() const override { return novel_page_visible_.load(); }
     virtual void SetPreviewImage(std::unique_ptr<LvglImage> image) override;
     virtual void SetupUI() override;
     // Add theme switching function

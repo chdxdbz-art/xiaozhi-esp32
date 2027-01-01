@@ -38,6 +38,20 @@ bool IsHiddenToolCodeMessage(const char* content) {
            (p[1] == ' ' || (p[1] >= 'a' && p[1] <= 'z') || (p[1] >= 'A' && p[1] <= 'Z'));
 }
 
+lv_color_t NovelFooterColor(const Theme* theme) {
+    if (theme != nullptr && theme->name() == "light") {
+        return lv_color_hex(0x616161);
+    }
+    return lv_color_hex(0x9E9E9E);
+}
+
+lv_color_t NovelDividerColor(const Theme* theme) {
+    if (theme != nullptr && theme->name() == "light") {
+        return lv_color_hex(0xCCCCCC);
+    }
+    return lv_color_hex(0x3A3A3A);
+}
+
 }  // namespace
 
 void LcdDisplay::InitializeLcdThemes() {
@@ -102,7 +116,7 @@ LcdDisplay::LcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_
         .callback =
             [](void* arg) {
                 if (MusicPlayer::GetInstance().IsPlaying()) {
-                    return; // 放歌期间保持歌曲封面常亮
+                    return;  // 放歌期间保持歌曲封面常亮
                 }
                 LcdDisplay* display = static_cast<LcdDisplay*>(arg);
                 display->SetPreviewImage(nullptr);
@@ -350,6 +364,13 @@ LcdDisplay::~LcdDisplay() {
         esp_timer_delete(preview_timer_);
     }
 
+    if (novel_panel_ != nullptr) {
+        lv_obj_del(novel_panel_);
+        novel_panel_ = nullptr;
+        novel_body_label_ = nullptr;
+        novel_divider_ = nullptr;
+        novel_footer_label_ = nullptr;
+    }
     if (preview_image_ != nullptr) {
         lv_obj_del(preview_image_);
     }
@@ -399,7 +420,145 @@ bool LcdDisplay::Lock(int timeout_ms) { return lvgl_port_lock(timeout_ms); }
 
 void LcdDisplay::Unlock() { lvgl_port_unlock(); }
 
+void LcdDisplay::SetupNovelOverlay(lv_obj_t* screen) {
+    auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
+    auto text_font = lvgl_theme->text_font()->font();
+
+    const int top_offset = text_font->line_height + lvgl_theme->spacing(4) + 2;
+    const int panel_h = std::max(80, height_ - top_offset);
+    const int footer_h = 24;
+    const int body_h = std::max(40, panel_h - footer_h - 8);
+
+    novel_panel_ = lv_obj_create(screen);
+    lv_obj_set_pos(novel_panel_, 0, top_offset);
+    lv_obj_set_size(novel_panel_, width_, panel_h);
+    lv_obj_set_style_radius(novel_panel_, 0, 0);
+    lv_obj_set_style_border_width(novel_panel_, 0, 0);
+    lv_obj_set_style_pad_all(novel_panel_, 0, 0);
+    lv_obj_set_style_bg_color(novel_panel_, lvgl_theme->background_color(), 0);
+    lv_obj_set_style_bg_opa(novel_panel_, LV_OPA_COVER, 0);
+    lv_obj_set_scrollbar_mode(novel_panel_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_remove_flag(novel_panel_, LV_OBJ_FLAG_SCROLLABLE);
+
+    // 整页正文区：保持当前 16px 正文字体大小，左对齐自动换行铺满屏幕
+    novel_body_label_ = lv_label_create(novel_panel_);
+    lv_obj_set_size(novel_body_label_, width_ - 16, body_h);
+    lv_obj_align(novel_body_label_, LV_ALIGN_TOP_LEFT, 8, 4);
+    lv_label_set_long_mode(novel_body_label_, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(novel_body_label_, text_font, 0);
+    lv_obj_set_style_text_align(novel_body_label_, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_set_style_text_line_space(novel_body_label_, 2, 0);
+    lv_obj_set_style_text_color(novel_body_label_, lvgl_theme->text_color(), 0);
+    lv_label_set_text(novel_body_label_, "");
+
+    // 正文与左下角书名章节之间的细分隔线
+    novel_divider_ = lv_obj_create(novel_panel_);
+    lv_obj_set_size(novel_divider_, width_ - 16, 1);
+    lv_obj_align(novel_divider_, LV_ALIGN_BOTTOM_MID, 0, -footer_h);
+    lv_obj_set_style_radius(novel_divider_, 0, 0);
+    lv_obj_set_style_border_width(novel_divider_, 0, 0);
+    lv_obj_set_style_pad_all(novel_divider_, 0, 0);
+    lv_obj_set_style_bg_color(novel_divider_, NovelDividerColor(current_theme_), 0);
+    lv_obj_set_style_bg_opa(novel_divider_, LV_OPA_70, 0);
+
+    // 左下角书名 + 章节栏（比正文小一档：约 0.80 倍缩放，浅灰护眼色，超长自动省略号）
+    novel_footer_label_ = lv_label_create(novel_panel_);
+    constexpr int kFooterScale = 205;  // 205 / 256 ~= 0.80x (~13px visual size)
+    lv_obj_set_width(novel_footer_label_, ((width_ - 16) * 256) / kFooterScale);
+    lv_obj_set_height(novel_footer_label_, text_font->line_height + 2);
+    lv_label_set_long_mode(novel_footer_label_, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(novel_footer_label_, text_font, 0);
+    lv_obj_set_style_text_align(novel_footer_label_, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_set_style_text_color(novel_footer_label_, NovelFooterColor(current_theme_), 0);
+    lv_obj_set_style_transform_pivot_x(novel_footer_label_, 0, 0);
+    lv_obj_set_style_transform_pivot_y(novel_footer_label_, LV_PCT(100), 0);
+    lv_obj_set_style_transform_scale(novel_footer_label_, kFooterScale, 0);
+    lv_obj_add_flag(novel_footer_label_, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+    lv_obj_align(novel_footer_label_, LV_ALIGN_BOTTOM_LEFT, 8, -3);
+    lv_label_set_text(novel_footer_label_, "");
+
+    lv_obj_add_flag(novel_panel_, LV_OBJ_FLAG_HIDDEN);
+    novel_page_visible_.store(false);
+
+    if (top_bar_ != nullptr) {
+        lv_obj_move_foreground(top_bar_);
+    }
+    if (status_bar_ != nullptr) {
+        lv_obj_move_foreground(status_bar_);
+    }
+    if (low_battery_popup_ != nullptr) {
+        lv_obj_move_foreground(low_battery_popup_);
+    }
+}
+
+void LcdDisplay::HideNovelPageLocked(bool restore_emoji) {
+    if (!novel_page_visible_.load()) {
+        return;
+    }
+    novel_page_visible_.store(false);
+    if (novel_panel_ != nullptr) {
+        lv_obj_add_flag(novel_panel_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (restore_emoji) {
+        bool has_preview =
+            (preview_image_ != nullptr && !lv_obj_has_flag(preview_image_, LV_OBJ_FLAG_HIDDEN));
+        if (emoji_box_ != nullptr && !has_preview) {
+            lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+            const char* txt = chat_message_label_ ? lv_label_get_text(chat_message_label_) : "";
+            lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, (txt && txt[0] != '\0') ? -82 : 0);
+        }
+        ShowEmotion();
+    }
+}
+
+void LcdDisplay::ShowNovelPage(const std::string& footer, const std::string& body) {
+    DisplayLockGuard lock(this);
+    if (novel_panel_ == nullptr || novel_body_label_ == nullptr || novel_footer_label_ == nullptr) {
+        return;
+    }
+
+    if (preview_timer_ != nullptr) {
+        esp_timer_stop(preview_timer_);
+    }
+    if (preview_image_ != nullptr) {
+        lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
+        if (preview_image_cached_) {
+            lv_image_set_src(preview_image_, nullptr);
+            lv_image_cache_drop(preview_image_cached_->image_dsc());
+            preview_image_cached_.reset();
+        }
+    }
+    if (gif_controller_) {
+        gif_controller_->Stop();
+    }
+    if (emoji_box_ != nullptr) {
+        lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (emoji_label_ != nullptr) {
+        lv_obj_add_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (emoji_image_ != nullptr) {
+        lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (bottom_bar_ != nullptr) {
+        lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    lv_label_set_text(novel_body_label_, body.c_str());
+    lv_label_set_text(novel_footer_label_, footer.c_str());
+    lv_obj_remove_flag(novel_panel_, LV_OBJ_FLAG_HIDDEN);
+    novel_page_visible_.store(true);
+}
+
+void LcdDisplay::HideNovelPage() {
+    DisplayLockGuard lock(this);
+    HideNovelPageLocked(true);
+}
+
 void LcdDisplay::ShowEmotion() {
+    if (novel_page_visible_.load()) {
+        return;
+    }
     // 对话期间若正在放歌，暂隐封面并显示表情容器（保留 preview_image_cached_ 缓存，聊完可恢复）
     if (preview_image_ != nullptr && !lv_obj_has_flag(preview_image_, LV_OBJ_FLAG_HIDDEN) &&
         MusicPlayer::GetInstance().IsPlaying() &&
@@ -566,6 +725,8 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_style_text_font(emoji_label_, large_icon_font, 0);
     lv_obj_set_style_text_color(emoji_label_, lvgl_theme->text_color(), 0);
     lv_label_set_text(emoji_label_, MATERIAL_SYMBOLS_ROBOT_2);
+
+    SetupNovelOverlay(screen);
 }
 #if CONFIG_IDF_TARGET_ESP32P4
 #define MAX_MESSAGES 40
@@ -581,6 +742,20 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
                  role, content);
     }
     DisplayLockGuard lock(this);
+    if (novel_page_visible_.load()) {
+        bool is_empty = (content == nullptr || content[0] == '\0');
+        if (role != nullptr && strcmp(role, "assistant") == 0) {
+            return;
+        }
+        if (role != nullptr && strcmp(role, "system") == 0 && is_empty) {
+            return;
+        }
+        if (role != nullptr && strcmp(role, "user") == 0 &&
+            (is_empty || strcmp(content, "读下一页") == 0)) {
+            return;
+        }
+        HideNovelPageLocked(false);
+    }
     if (content_ == nullptr) {
         if (setup_ui_called_) {
             ESP_LOGW(TAG,
@@ -714,6 +889,7 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
     if (content_ == nullptr || image == nullptr) {
         return;
     }
+    HideNovelPageLocked(false);
 
     auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
     lv_obj_t* img_bubble = lv_obj_create(content_);
@@ -802,6 +978,7 @@ void LcdDisplay::RemoveChatMessage(const char* role, const char* content) {
 
 void LcdDisplay::ClearChatMessages() {
     DisplayLockGuard lock(this);
+    HideNovelPageLocked(false);
     if (content_ == nullptr) {
         return;
     }
@@ -864,7 +1041,7 @@ void LcdDisplay::SetupUI() {
     lv_obj_center(emoji_image_);
     lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
 
-    /* Middle layer: preview_image_ - 居中大图（歌曲封面自适应尺寸） */
+    /* Middle layer: preview_image_ - 居中大图（歌曲封面 / 股票卡片自适应尺寸） */
     preview_image_ = lv_image_create(screen);
     lv_obj_set_size(preview_image_, 172, 172);
     lv_image_set_inner_align(preview_image_, LV_IMAGE_ALIGN_CENTER);
@@ -1007,6 +1184,8 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_style_text_color(low_battery_label_, lv_color_white(), 0);
     lv_obj_center(low_battery_label_);
     lv_obj_add_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN);
+
+    SetupNovelOverlay(screen);
 }
 
 static void SetEmojiBounce(lv_obj_t* emoji_box, bool enable) {
@@ -1031,16 +1210,19 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
             lv_image_cache_drop(preview_image_cached_->image_dsc());
             preview_image_cached_.reset();
         }
-        if (emoji_box_ != nullptr) {
+        if (emoji_box_ != nullptr && !novel_page_visible_.load()) {
             lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
             const char* txt = chat_message_label_ ? lv_label_get_text(chat_message_label_) : "";
             lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, (txt && txt[0] != '\0') ? -82 : 0);
         }
-        if (gif_controller_) {
+        if (gif_controller_ && !novel_page_visible_.load()) {
             gif_controller_->Start();
         }
         return;
     }
+
+    // 歌曲封面或股票卡片弹出时自动退出小说阅读层，避免叠屏
+    HideNovelPageLocked(false);
 
     auto img_dsc = image->image_dsc();
     lv_image_header_t header = {};
@@ -1085,18 +1267,33 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
 
     bool is_music = MusicPlayer::GetInstance().IsPlaying();
     bool has_lyrics = is_music && MusicPlayer::GetInstance().HasLyrics();
-    uint32_t target_size = has_lyrics ? 136 : 172;
-    int32_t y_offset = has_lyrics ? -50 : -22;
+    // 竖屏 240x320 股票卡片自动满屏居中展示，且由 StockAssistant 自身的 60 秒定时器管理收起
+    bool is_portrait_card = (!is_music && img_h > img_w && img_h >= 240);
 
-    lv_obj_set_size(preview_image_, target_size, target_size);
-    lv_image_set_inner_align(preview_image_, LV_IMAGE_ALIGN_CENTER);
-    lv_obj_align(preview_image_, LV_ALIGN_CENTER, 0, y_offset);
-    lv_image_set_src(preview_image_, img_dsc);
+    if (is_portrait_card) {
+        lv_obj_set_size(preview_image_, width_, height_);
+        lv_image_set_inner_align(preview_image_, LV_IMAGE_ALIGN_CENTER);
+        lv_obj_align(preview_image_, LV_ALIGN_CENTER, 0, 0);
+        lv_image_set_src(preview_image_, img_dsc);
+        uint32_t scale_w = (static_cast<uint32_t>(width_) * 256) / img_w;
+        uint32_t scale_h = (static_cast<uint32_t>(height_) * 256) / img_h;
+        uint32_t scale = std::min(scale_w, scale_h);
+        if (scale > 512) scale = 512;
+        lv_image_set_scale(preview_image_, scale);
+    } else {
+        uint32_t target_size = has_lyrics ? 136 : 172;
+        int32_t y_offset = has_lyrics ? -50 : -22;
 
-    uint32_t max_dim = std::max(img_w, img_h);
-    uint32_t scale = (target_size * 256) / max_dim;
-    if (scale > 512) scale = 512;
-    lv_image_set_scale(preview_image_, scale);
+        lv_obj_set_size(preview_image_, target_size, target_size);
+        lv_image_set_inner_align(preview_image_, LV_IMAGE_ALIGN_CENTER);
+        lv_obj_align(preview_image_, LV_ALIGN_CENTER, 0, y_offset);
+        lv_image_set_src(preview_image_, img_dsc);
+
+        uint32_t max_dim = std::max(img_w, img_h);
+        uint32_t scale = (target_size * 256) / max_dim;
+        if (scale > 512) scale = 512;
+        lv_image_set_scale(preview_image_, scale);
+    }
 
     bool is_chat_active = (Application::GetInstance().GetDeviceState() != kDeviceStateIdle);
     esp_timer_stop(preview_timer_);
@@ -1112,12 +1309,15 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
     if (emoji_box_ != nullptr) {
         lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
     }
+    if (is_portrait_card && bottom_bar_ != nullptr) {
+        lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
+    }
     lv_obj_remove_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
     SetEmojiBounce(emoji_box_, false);
-    if (bottom_bar_ != nullptr && !lv_obj_has_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN)) {
+    if (!is_portrait_card && bottom_bar_ != nullptr && !lv_obj_has_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN)) {
         lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, has_lyrics ? -10 : -12);
     }
-    if (!is_music) {
+    if (!is_music && !is_portrait_card) {
         ESP_ERROR_CHECK(esp_timer_start_once(preview_timer_, PREVIEW_IMAGE_DURATION_MS * 1000));
     }
 }
@@ -1135,10 +1335,27 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
     if (chat_message_label_ == nullptr) {
         return;
     }
+
+    bool is_empty = (content == nullptr || content[0] == '\0');
+    if (novel_page_visible_.load()) {
+        // 小说整页阅读中：屏蔽云端单句字幕覆盖整页；空系统消息也不打断阅读
+        if (role != nullptr && strcmp(role, "assistant") == 0) {
+            return;
+        }
+        if (role != nullptr && strcmp(role, "system") == 0 && is_empty) {
+            return;
+        }
+        if (role != nullptr && strcmp(role, "user") == 0 &&
+            (is_empty || strcmp(content, "读下一页") == 0)) {
+            return;
+        }
+        // 模式二用户开口说话或出现非空系统警报时，切回正常聊天界面显示
+        HideNovelPageLocked(false);
+    }
+
     lv_anim_delete(chat_message_label_, nullptr);
     lv_label_set_text(chat_message_label_, content ? content : "");
 
-    bool is_empty = (content == nullptr || content[0] == '\0');
     bool is_music_playing = MusicPlayer::GetInstance().IsPlaying();
     bool is_chat_active = (Application::GetInstance().GetDeviceState() != kDeviceStateIdle);
     bool is_music_msg = (!is_empty && strncmp(content, "♪", 3) == 0);
@@ -1153,8 +1370,7 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
 
     bool has_preview = (preview_image_ != nullptr && !lv_obj_has_flag(preview_image_, LV_OBJ_FLAG_HIDDEN));
     bool is_music_ui = !is_chat_active && (is_music_playing || has_preview || is_music_msg);
-    bool is_novel = SdNovelManager::GetInstance().IsAutoReading() ||
-                    (!is_empty && strlen(content) > 150);
+    bool is_long_text = (!is_empty && strlen(content) > 150);
 
     if (bottom_bar_ != nullptr) {
         if (is_empty) {
@@ -1166,7 +1382,7 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
             }
         } else if (!hide_subtitle_) {
             lv_obj_remove_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
-            if (is_novel) {
+            if (is_long_text && !is_music_ui) {
                 if (emoji_box_ != nullptr) lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
                 lv_obj_set_style_max_height(bottom_bar_, height_ - 56, 0);
                 lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_LEFT, 0);
@@ -1220,7 +1436,7 @@ void LcdDisplay::RemoveChatMessage(const char* role, const char* content) {
     if (bottom_bar_ != nullptr) {
         lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
     }
-    if (emoji_box_ != nullptr &&
+    if (emoji_box_ != nullptr && !novel_page_visible_.load() &&
         (preview_image_ == nullptr || lv_obj_has_flag(preview_image_, LV_OBJ_FLAG_HIDDEN))) {
         lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, 0);
@@ -1229,6 +1445,7 @@ void LcdDisplay::RemoveChatMessage(const char* role, const char* content) {
 
 void LcdDisplay::ClearChatMessages() {
     DisplayLockGuard lock(this);
+    HideNovelPageLocked(false);
     SetEmojiBounce(emoji_box_, false);
     if (chat_message_label_ != nullptr) {
         lv_label_set_text(chat_message_label_, "");
@@ -1248,6 +1465,9 @@ bool LcdDisplay::SetEmotion(const char* emotion) {
     if (!setup_ui_called_) {
         ESP_LOGW(TAG, "SetEmotion('%s') called before SetupUI() - emotion will not be displayed!",
                  emotion ? emotion : "");
+    }
+    if (novel_page_visible_.load()) {
+        return true;
     }
     if (emoji_image_ == nullptr || emotion == nullptr) {
         if (setup_ui_called_ && emoji_image_ == nullptr) {
@@ -1424,6 +1644,19 @@ void LcdDisplay::SetTheme(Theme* theme) {
     lv_obj_set_style_text_color(battery_label_, lvgl_theme->text_color(), 0);
     lv_obj_set_style_text_color(emoji_label_, lvgl_theme->text_color(), 0);
 
+    if (novel_panel_ != nullptr) {
+        lv_obj_set_style_bg_color(novel_panel_, lvgl_theme->background_color(), 0);
+    }
+    if (novel_body_label_ != nullptr) {
+        lv_obj_set_style_text_color(novel_body_label_, lvgl_theme->text_color(), 0);
+    }
+    if (novel_footer_label_ != nullptr) {
+        lv_obj_set_style_text_color(novel_footer_label_, NovelFooterColor(lvgl_theme), 0);
+    }
+    if (novel_divider_ != nullptr) {
+        lv_obj_set_style_bg_color(novel_divider_, NovelDividerColor(lvgl_theme), 0);
+    }
+
 #if CONFIG_USE_WECHAT_MESSAGE_STYLE
     lv_obj_set_style_bg_opa(content_, LV_OPA_TRANSP, 0);
 
@@ -1487,7 +1720,7 @@ void LcdDisplay::SetHideSubtitle(bool hide) {
     DisplayLockGuard lock(this);
     hide_subtitle_ = hide;
 
-    if (bottom_bar_ != nullptr) {
+    if (bottom_bar_ != nullptr && !novel_page_visible_.load()) {
         if (hide) {
             lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
         } else {

@@ -17,6 +17,7 @@
 #include "settings.h"
 #include "sd_novel_manager.h"
 #include "music_player.h"
+#include "stock_assistant.h"
 #include "alarm_manager.h"
 #include "astro_ephemeris.h"
 #include "web_search_format.h"
@@ -251,8 +252,8 @@ void McpServer::AddCommonTools() {
             "2. Answering why the device rebooted or restarted - whether it was powered on, "
             "reset by its button, or crashed. This is about the device, not about the "
             "conversation.\n"
-            "3. As the first step to control the device (e.g. turn up / down the volume of the "
-            "audio speaker, etc.)",
+            "3. As the first step to control the device (e.g. turn up / down the volume of "
+            "the audio speaker, etc.)",
             PropertyList(), [&board](const PropertyList& properties) -> ReturnValue {
                 return board.GetDeviceStatusJson();
             });
@@ -367,21 +368,40 @@ void McpServer::AddCommonTools() {
             });
 
     AddTool("self.novel.read",
-            "从 SD 卡读取并朗读指定小说（自动从上次书签进度继续）。\n"
+            "从 SD 卡读取并朗读指定小说（默认从上次书签继续，支持直接跳转到指定章节）。\n"
             "Args:\n"
-            "  `filename`: 小说完整文件名（带 .txt 后缀，如不明确先调用 self.novel.list 查询）。\n"
-            "  `mode`: 朗读模式。默认 1（模式一：自动连播并自动翻页）；仅当用户明确要求单页朗读/手动翻页时传 2。\n"
+            "  `filename`: 小说文件名或书名关键词（如不明确先调用 self.novel.list 查询）。\n"
+            "  `mode`: 朗读模式。默认 1（模式一：自动连播并自动翻页）；仅当用户明确要求单页朗读/手动翻页/模式二时传 2。\n"
+            "  `chapter`: 可选，用户要求跳到指定章节时填写（如 \"第25章\"、\"第二十五回\"、\"序章\" 或章节标题关键词）；不跳转传空字符串 \"\"。\n"
             "重要：拿到正文后，必须严格逐字朗读，不要总结、不要评价、不要增删字词。",
             PropertyList({
                 Property("filename", kPropertyTypeString),
-                Property("mode", kPropertyTypeInteger, 1, 1, 2)
+                Property("mode", kPropertyTypeInteger, 1, 1, 2),
+                Property("chapter", kPropertyTypeString, std::string(""))
             }),
             [](const PropertyList& properties) -> ReturnValue {
                 auto filename = properties["filename"].value<std::string>();
                 int mode = properties["mode"].value<int>();
+                auto chapter = properties["chapter"].value<std::string>();
+
+                // 进入听书前先释放音乐播放器和股票卡片，确保功能互斥不抢屏
+                MusicPlayer::GetInstance().Stop();
+                StockAssistant::GetInstance().ClearCard();
+
                 auto& mgr = SdNovelManager::GetInstance();
-                mgr.SetAutoRead(mode == 1, filename);
-                std::string text = mgr.ReadNextPage(filename);
+                std::string resolved = mgr.ResolveFilename(filename);
+
+                if (!chapter.empty()) {
+                    std::string matched;
+                    std::string err;
+                    if (!mgr.JumpToChapter(resolved, chapter, matched, err)) {
+                        mgr.StopReading(true);
+                        return err;
+                    }
+                }
+
+                mgr.SetAutoRead(mode == 1, resolved);
+                std::string text = mgr.ReadNextPage(resolved, true);
                 return "【请严格逐字朗读以下正文，不要添加任何开场白或点评】\n" + text;
             });
 
@@ -394,16 +414,18 @@ void McpServer::AddCommonTools() {
                 if (book.empty()) {
                     return "当前没有正在读的小说，请先调用 self.novel.list 查看书单并选择一本。";
                 }
-                std::string text = mgr.ReadNextPage(book);
+                MusicPlayer::GetInstance().Stop();
+                StockAssistant::GetInstance().ClearCard();
+                std::string text = mgr.ReadNextPage(book, true);
                 return "【请严格逐字朗读以下正文，不要添加任何开场白或点评】\n" + text;
             });
 
     AddTool("self.novel.stop",
-            "停止自动连播小说。当用户说暂停、别读了、停止听书时调用。",
+            "停止自动连播小说并退出小说全屏阅读界面。当用户说暂停、别读了、停止听书时调用。",
             PropertyList(),
             [](const PropertyList& properties) -> ReturnValue {
-                SdNovelManager::GetInstance().SetAutoRead(false);
-                return "已停止自动朗读，当前阅读进度已自动保存。";
+                SdNovelManager::GetInstance().StopReading(true);
+                return "已停止朗读，当前阅读进度已自动保存。";
             });
 
     // === 自定义免会员在线音乐 + SD 卡本地放歌工具 ===
@@ -419,6 +441,8 @@ void McpServer::AddCommonTools() {
                 Property("index", kPropertyTypeInteger, 1, 1, 10)
             }),
             [](const PropertyList& properties) -> ReturnValue {
+                SdNovelManager::GetInstance().StopReading(true);
+                StockAssistant::GetInstance().ClearCard();
                 auto song = properties["song_name"].value<std::string>();
                 auto artist = properties["artist"].value<std::string>();
                 int index = properties["index"].value<int>();
@@ -435,8 +459,13 @@ void McpServer::AddCommonTools() {
                 Property("song_name", kPropertyTypeString, "")
             }),
             [](const PropertyList& properties) -> ReturnValue {
+                auto action = properties["action"].value<std::string>();
+                if (action == "play_loop") {
+                    SdNovelManager::GetInstance().StopReading(true);
+                    StockAssistant::GetInstance().ClearCard();
+                }
                 return MusicPlayer::GetInstance().ManageFavorites(
-                    properties["action"].value<std::string>(),
+                    action,
                     properties["song_name"].value<std::string>());
             });
 
@@ -453,6 +482,8 @@ void McpServer::AddCommonTools() {
          "  `filename`: 完整文件名（带 .mp3 后缀，不确定先调用 self.music.list_local 查询）。",
          PropertyList({Property("filename", kPropertyTypeString)}),
          [](const PropertyList& properties) -> ReturnValue {
+             SdNovelManager::GetInstance().StopReading(true);
+             StockAssistant::GetInstance().ClearCard();
              return MusicPlayer::GetInstance().PlayLocal(properties["filename"].value<std::string>());
          });
 
@@ -521,9 +552,7 @@ AddTool("self.alarm.set_ringtone",
 
  AddTool("self.power.set_sleep_schedule",
          "设置每天定时深度睡眠省电时段（休眠期间如有闹钟会自动提前醒来）。\n"
-         "Args:\n  `enable`: 是否开启。\n  `start_hour`: 开始小时(0-23)。\n"
-         "  `start_minute`: 开始分钟(0-59)。\n  `end_hour`: 结束小时(0-23)。\n"
-         "  `end_minute`: 结束分钟(0-59)。",
+         "Args:\n  `enable`: 是否开启。\n  `start_hour`: 开始小时(0-23)。\n  `start_minute`: 开始分钟(0-59)。\n  `end_hour`: 结束小时(0-23)。\n  `end_minute`: 结束分钟(0-59)。",
          PropertyList({
              Property("enable", kPropertyTypeBoolean),
              Property("start_hour", kPropertyTypeInteger, 1, 0, 23),

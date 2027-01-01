@@ -1,6 +1,11 @@
 #include "sd_novel_manager.h"
 #include "music_player.h"
 #include "stock_assistant.h"
+#include "application.h"
+#include "board.h"
+#include "display.h"
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <esp_log.h>
 #include <esp_vfs_fat.h>
 #include <sdmmc_cmd.h>
@@ -413,6 +418,8 @@ static esp_err_t upload_post_handler(httpd_req_t* req) {
     // 重新上传同名小说时清除旧书签，避免偏移量错位
     std::string pos_path = filepath + ".pos";
     remove(pos_path.c_str());
+    std::string chap_path = filepath + ".chap";
+    remove(chap_path.c_str());
     ESP_LOGI(TAG, "Uploaded file: %s", filepath.c_str());
     httpd_resp_sendstr(req, "OK");
     return ESP_OK;
@@ -518,6 +525,8 @@ static esp_err_t delete_post_handler(httpd_req_t* req) {
     }
     std::string full_path = "/sdcard/" + name;
     if (remove(full_path.c_str()) == 0) {
+        remove((full_path + ".pos").c_str());
+        remove((full_path + ".chap").c_str());
         httpd_resp_sendstr(req, "OK");
         return ESP_OK;
     }
@@ -570,49 +579,60 @@ bool SdNovelManager::StartWebServer() {
     return true;
 }
 
-std::string SdNovelManager::ListNovels() {
-    if (!sd_mounted_ && !InitSdCard()) return "未检测到 SD 卡，请检查接线或插卡。";
-    DIR* dir = opendir(MOUNT_POINT);
-    if (!dir) return "无法打开 SD 卡目录。";
+namespace {
 
-    std::string list;
-    struct dirent* entry;
-    while ((entry = readdir(dir)) != nullptr) {
-        std::string name = entry->d_name;
-        if (name.size() > 4) {
-            std::string ext = name.substr(name.size() - 4);
-            std::transform(ext.begin(), ext.end(), ext.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (ext == ".txt") {
-                if (!list.empty()) list += "、";
-                list += name;
-            }
+std::string ToLowerAsciiNovel(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+std::string TrimWhitespace(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[start]);
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            start++;
+        } else if (start + 2 < s.size() && c == 0xE3 &&
+                   static_cast<unsigned char>(s[start + 1]) == 0x80 &&
+                   static_cast<unsigned char>(s[start + 2]) == 0x80) {
+            // 全角空格 U+3000
+            start += 3;
+        } else {
+            break;
         }
     }
-    closedir(dir);
-    return list.empty() ? "SD 卡里还没有 txt 小说，请用浏览器打开设备 IP 上传。" : ("SD 卡里的小说有：" + list);
-}
-
-long SdNovelManager::LoadBookmark(const std::string& filename) {
-    std::string pos_path = std::string(MOUNT_POINT) + "/" + filename + ".pos";
-    FILE* fp = fopen(pos_path.c_str(), "r");
-    if (!fp) return 0;
-    long offset = 0;
-    fscanf(fp, "%ld", &offset);
-    fclose(fp);
-    return offset;
-}
-
-void SdNovelManager::SaveBookmark(const std::string& filename, long offset) {
-    std::string pos_path = std::string(MOUNT_POINT) + "/" + filename + ".pos";
-    FILE* fp = fopen(pos_path.c_str(), "w");
-    if (fp) {
-        fprintf(fp, "%ld", offset);
-        fclose(fp);
+    size_t end = s.size();
+    while (end > start) {
+        unsigned char c = static_cast<unsigned char>(s[end - 1]);
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            end--;
+        } else if (end >= start + 3 &&
+                   static_cast<unsigned char>(s[end - 3]) == 0xE3 &&
+                   static_cast<unsigned char>(s[end - 2]) == 0x80 &&
+                   static_cast<unsigned char>(s[end - 1]) == 0x80) {
+            end -= 3;
+        } else {
+            break;
+        }
     }
+    return s.substr(start, end - start);
 }
 
-static bool IsLikelyValidUtf8(const char* data, size_t len) {
+bool EndsWithTxt(const std::string& name) {
+    if (name.size() <= 4) return false;
+    return ToLowerAsciiNovel(name.substr(name.size() - 4)) == ".txt";
+}
+
+size_t Utf8CharLen(unsigned char lead) {
+    if (lead < 0x80) return 1;
+    if ((lead & 0xE0) == 0xC0) return 2;
+    if ((lead & 0xF0) == 0xE0) return 3;
+    if ((lead & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+bool IsLikelyValidUtf8(const char* data, size_t len) {
     size_t i = 0;
     size_t bad = 0;
     while (i < len) {
@@ -639,86 +659,712 @@ static bool IsLikelyValidUtf8(const char* data, size_t len) {
     return bad <= 3;
 }
 
-std::string SdNovelManager::ReadNextPage(const std::string& filename) {
-    if (!sd_mounted_ && !InitSdCard()) return "未检测到 SD 卡。";
+bool IsChapterHeadingLine(const std::string& raw_line) {
+    std::string line = TrimWhitespace(raw_line);
+    if (line.empty() || line.size() > 96) return false;
 
-    std::string filepath = std::string(MOUNT_POINT) + "/" + filename;
-    FILE* fp = fopen(filepath.c_str(), "rb");
-    if (!fp) return "找不到小说文件：" + filename;
-
-    long offset = LoadBookmark(filename);
-    fseek(fp, offset, SEEK_SET);
-
-    // 使用堆内存每次读取约 900 字节（约 300 汉字，约 50~60 秒翻一页，且避免占满栈帧）
-    constexpr size_t kPageBytes = 900;
-    std::string buf(kPageBytes, '\0');
-    size_t read_len = fread(buf.data(), 1, kPageBytes, fp);
-    fclose(fp);
-
-    if (read_len == 0) {
-        auto_reading_ = false;
-        pending_next_page_ = false;
-        return "这本小说已经全部读完了。";
-    }
-
-    size_t start_pos = 0;
-    if (offset == 0 && read_len >= 3 &&
-        static_cast<unsigned char>(buf[0]) == 0xEF &&
-        static_cast<unsigned char>(buf[1]) == 0xBB &&
-        static_cast<unsigned char>(buf[2]) == 0xBF) {
-        start_pos = 3;
-    }
-
-    // 读满一页时：先保证不切断多字节 UTF-8 汉字，再尽量在句号/感叹号/问号/换行处自然断句
-    size_t valid_len = read_len;
-    if (read_len == kPageBytes) {
-        while (valid_len > start_pos &&
-               (static_cast<unsigned char>(buf[valid_len - 1]) & 0xC0) == 0x80) {
-            valid_len--;
-        }
-        if (valid_len > start_pos &&
-            (static_cast<unsigned char>(buf[valid_len - 1]) & 0x80) != 0) {
-            valid_len--;
-        }
-        if (valid_len <= start_pos) valid_len = read_len;
-
-        size_t min_cut = start_pos + (valid_len - start_pos) / 2;
-        size_t best_cut = valid_len;
-        for (size_t pos = valid_len; pos > min_cut; --pos) {
-            if (buf[pos - 1] == '\n') {
-                best_cut = pos;
-                break;
+    // 匹配 "第...章/回/节/集/卷/幕/篇/话"
+    if (line.rfind("第", 0) == 0) {
+        static const char* const kUnits[] = {"章", "回", "节", "集", "卷", "幕", "篇", "话"};
+        for (const char* u : kUnits) {
+            size_t p = line.find(u, 3);
+            if (p != std::string::npos && p <= 36) {
+                return true;
             }
-            if (pos >= start_pos + 3) {
-                unsigned char b0 = static_cast<unsigned char>(buf[pos - 3]);
-                unsigned char b1 = static_cast<unsigned char>(buf[pos - 2]);
-                unsigned char b2 = static_cast<unsigned char>(buf[pos - 1]);
-                // 匹配中文句号(。)、感叹号(！)、问号(？)、分号(；)、右双引号(”)
-                bool is_end_punct =
-                    (b0 == 0xE3 && b1 == 0x80 && b2 == 0x82) ||
-                    (b0 == 0xEF && b1 == 0xBC && (b2 == 0x81 || b2 == 0x9F || b2 == 0x9B)) ||
-                    (b0 == 0xE2 && b1 == 0x80 && b2 == 0x9D);
-                if (is_end_punct) {
-                    best_cut = pos;
-                    break;
+        }
+    }
+    static const char* const kSpecials[] = {"序章", "序幕", "楔子", "引子", "前言", "尾声", "番外", "后记"};
+    for (const char* sp : kSpecials) {
+        if (line.rfind(sp, 0) == 0) return true;
+    }
+    std::string low = ToLowerAsciiNovel(line);
+    if (low.rfind("chapter", 0) == 0) return true;
+    return false;
+}
+
+std::string CleanBookTitle(const std::string& filename) {
+    std::string title = filename;
+    if (EndsWithTxt(title)) {
+        title.resize(title.size() - 4);
+    }
+    return title;
+}
+
+std::string BuildFooterText(const std::string& filename, const std::string& chapter) {
+    std::string title = CleanBookTitle(filename);
+    if (chapter.empty()) {
+        return "《" + title + "》";
+    }
+    return "《" + title + "》· " + chapter;
+}
+
+// 阿拉伯数字(1~9999)转简体中文数字（如 25 -> "二十五", 105 -> "一百零五", 12 -> "十二"）
+std::string IntToChineseNum(int num) {
+    if (num <= 0 || num > 9999) return "";
+    static const char* const kDigits[] = {"零", "一", "二", "三", "四", "五", "六", "七", "八", "九"};
+    std::string out;
+    int qian = num / 1000;
+    int bai = (num % 1000) / 100;
+    int shi = (num % 100) / 10;
+    int ge = num % 10;
+    bool need_zero = false;
+
+    if (qian > 0) {
+        out += kDigits[qian];
+        out += "千";
+    }
+    if (bai > 0) {
+        out += kDigits[bai];
+        out += "百";
+    } else if (qian > 0 && (shi > 0 || ge > 0)) {
+        need_zero = true;
+    }
+    if (shi > 0) {
+        if (need_zero) {
+            out += "零";
+            need_zero = false;
+        }
+        if (!(shi == 1 && qian == 0 && bai == 0)) {
+            out += kDigits[shi];
+        }
+        out += "十";
+    } else if (bai > 0 && ge > 0) {
+        need_zero = true;
+    }
+    if (ge > 0) {
+        if (need_zero) out += "零";
+        out += kDigits[ge];
+    }
+    return out;
+}
+
+// 从查询词中提取章节序号（支持阿拉伯数字与中文数字，如 "25" / "第25章" / "第二十五回" / "一百零八"）
+int ExtractChapterNumber(const std::string& query) {
+    // 1. 优先提取阿拉伯数字
+    for (size_t i = 0; i < query.size(); ++i) {
+        if (std::isdigit(static_cast<unsigned char>(query[i]))) {
+            int val = 0;
+            while (i < query.size() && std::isdigit(static_cast<unsigned char>(query[i]))) {
+                val = val * 10 + (query[i] - '0');
+                i++;
+                if (val > 99999) break;
+            }
+            if (val > 0) return val;
+        }
+    }
+
+    // 2. 解析中文数字（零一二两三四五六七八九十百千）
+    auto match_cn = [](const std::string& s, size_t pos, int& digit, int& unit, size_t& len) -> bool {
+        struct MapItem { const char* str; int d; int u; };
+        static const MapItem kMap[] = {
+            {"零", 0, 0}, {"〇", 0, 0},
+            {"一", 1, 0}, {"二", 2, 0}, {"两", 2, 0}, {"三", 3, 0}, {"四", 4, 0},
+            {"五", 5, 0}, {"六", 6, 0}, {"七", 7, 0}, {"八", 8, 0}, {"九", 9, 0},
+            {"十", -1, 10}, {"百", -1, 100}, {"千", -1, 1000},
+        };
+        for (const auto& m : kMap) {
+            size_t ml = std::strlen(m.str);
+            if (pos + ml <= s.size() && s.compare(pos, ml, m.str) == 0) {
+                digit = m.d;
+                unit = m.u;
+                len = ml;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (size_t i = 0; i < query.size(); ) {
+        int d = 0, u = 0;
+        size_t len = 0;
+        if (match_cn(query, i, d, u, len)) {
+            int total = 0;
+            int cur = 0;
+            bool saw_any = false;
+            while (i < query.size() && match_cn(query, i, d, u, len)) {
+                saw_any = true;
+                if (u > 0) {
+                    if (cur == 0) cur = 1;
+                    total += cur * u;
+                    cur = 0;
+                } else {
+                    cur = d;
+                }
+                i += len;
+            }
+            total += cur;
+            if (saw_any && total > 0) return total;
+        } else {
+            i += Utf8CharLen(static_cast<unsigned char>(query[i]));
+        }
+    }
+    return 0;
+}
+
+bool LineMatchesChapterNumber(const std::string& trimmed, int num,
+                              const std::string& arabic_str,
+                              const std::string& cn_str) {
+    if (trimmed.empty() || trimmed.size() > 96 || num <= 0) return false;
+
+    static const char* const kUnits[] = {"章", "回", "节", "集", "卷", "幕", "篇", "话"};
+    auto check_prefix_di = [&](const std::string& num_tok) -> bool {
+        if (num_tok.empty()) return false;
+        std::string head = "第" + num_tok;
+        if (trimmed.rfind(head, 0) != 0) return false;
+        size_t after = head.size();
+        for (const char* u : kUnits) {
+            size_t ul = std::strlen(u);
+            if (trimmed.compare(after, ul, u) == 0) return true;
+        }
+        // 也兼容 "第25 " 或 "第25" 独占一行
+        if (after == trimmed.size() || trimmed[after] == ' ' || trimmed[after] == '\t') {
+            return true;
+        }
+        return false;
+    };
+
+    if (check_prefix_di(arabic_str) || check_prefix_di(cn_str)) {
+        return true;
+    }
+
+    // 兼容 "第025章" 等前导零写法
+    if (trimmed.rfind("第", 0) == 0) {
+        size_t p = 3;
+        while (p < trimmed.size() && trimmed[p] == '0') p++;
+        if (p > 3 && trimmed.compare(p, arabic_str.size(), arabic_str) == 0) {
+            size_t after = p + arabic_str.size();
+            for (const char* u : kUnits) {
+                if (trimmed.compare(after, std::strlen(u), u) == 0) return true;
+            }
+        }
+    }
+
+    // 兼容 "Chapter 25"
+    std::string low = ToLowerAsciiNovel(trimmed);
+    if (low.rfind("chapter", 0) == 0) {
+        size_t p = 7;
+        while (p < low.size() && (low[p] == ' ' || low[p] == '.')) p++;
+        if (low.compare(p, arabic_str.size(), arabic_str) == 0) {
+            size_t after = p + arabic_str.size();
+            if (after == low.size() || !std::isdigit(static_cast<unsigned char>(low[after]))) {
+                return true;
+            }
+        }
+    }
+
+    // 兼容纯数字开头短标题："25." / "25、" / "25 "（限制行长避免误命中正文）
+    if (trimmed.size() <= 64 && trimmed.rfind(arabic_str, 0) == 0) {
+        size_t after = arabic_str.size();
+        if (after < trimmed.size()) {
+            if (trimmed[after] == '.' || trimmed[after] == ' ' || trimmed[after] == ':' ||
+                trimmed.compare(after, 3, "、") == 0 ||
+                trimmed.compare(after, 3, "：") == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+std::string SdNovelManager::GetCurrentBook() const {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    return current_book_;
+}
+
+std::string SdNovelManager::GetCurrentChapter() const {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    return current_chapter_;
+}
+
+std::string SdNovelManager::ResolveFilename(const std::string& raw_name) {
+    std::string name = TrimWhitespace(raw_name);
+    if (name.empty()) return "";
+    if (!sd_mounted_ && !InitSdCard()) return name;
+
+    auto file_exists = [](const std::string& fname) -> bool {
+        std::string full = std::string(MOUNT_POINT) + "/" + fname;
+        struct stat st = {};
+        return stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+    };
+
+    if (file_exists(name)) return name;
+    if (!EndsWithTxt(name) && file_exists(name + ".txt")) {
+        return name + ".txt";
+    }
+
+    // 模糊匹配：例如传入 "明朝那些事儿" 自动匹配 "明朝那些事儿（全集）-当年明月.txt"
+    std::string key = ToLowerAsciiNovel(CleanBookTitle(name));
+    DIR* dir = opendir(MOUNT_POINT);
+    if (!dir) return name;
+
+    std::string best;
+    struct dirent* entry;
+    while ((entry = readdir(dir)) != nullptr) {
+        std::string cand = entry->d_name;
+        if (!EndsWithTxt(cand)) continue;
+        std::string low_cand = ToLowerAsciiNovel(cand);
+        if (low_cand.find(key) != std::string::npos) {
+            if (best.empty() || cand.size() < best.size()) {
+                best = cand;
+            }
+        }
+    }
+    closedir(dir);
+    return best.empty() ? name : best;
+}
+
+std::string SdNovelManager::ListNovels() {
+    if (!sd_mounted_ && !InitSdCard()) return "未检测到 SD 卡，请检查接线或插卡。";
+    DIR* dir = opendir(MOUNT_POINT);
+    if (!dir) return "无法打开 SD 卡目录。";
+
+    std::string list;
+    struct dirent* entry;
+    while ((entry = readdir(dir)) != nullptr) {
+        std::string name = entry->d_name;
+        if (EndsWithTxt(name)) {
+            if (!list.empty()) list += "、";
+            list += name;
+        }
+    }
+    closedir(dir);
+    return list.empty() ? "SD 卡里还没有 txt 小说，请用浏览器打开设备 IP 上传。" : ("SD 卡里的小说有：" + list);
+}
+
+long SdNovelManager::LoadBookmark(const std::string& filename) {
+    std::string pos_path = std::string(MOUNT_POINT) + "/" + filename + ".pos";
+    FILE* fp = fopen(pos_path.c_str(), "r");
+    if (!fp) return 0;
+    long offset = 0;
+    if (fscanf(fp, "%ld", &offset) != 1 || offset < 0) {
+        offset = 0;
+    }
+    fclose(fp);
+    return offset;
+}
+
+void SdNovelManager::SaveBookmark(const std::string& filename, long offset) {
+    std::string pos_path = std::string(MOUNT_POINT) + "/" + filename + ".pos";
+    FILE* fp = fopen(pos_path.c_str(), "w");
+    if (fp) {
+        fprintf(fp, "%ld", offset);
+        fclose(fp);
+    }
+}
+
+std::string SdNovelManager::LoadChapterName(const std::string& filename) {
+    std::string chap_path = std::string(MOUNT_POINT) + "/" + filename + ".chap";
+    FILE* fp = fopen(chap_path.c_str(), "rb");
+    if (!fp) return "";
+    char buf[128] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    return TrimWhitespace(std::string(buf, n));
+}
+
+void SdNovelManager::SaveChapterName(const std::string& filename, const std::string& chapter) {
+    std::string chap_path = std::string(MOUNT_POINT) + "/" + filename + ".chap";
+    FILE* fp = fopen(chap_path.c_str(), "wb");
+    if (fp) {
+        fwrite(chapter.data(), 1, chapter.size(), fp);
+        fclose(fp);
+    }
+}
+
+bool SdNovelManager::JumpToChapter(const std::string& filename, const std::string& chapter_query,
+                                   std::string& out_matched_heading, std::string& out_error) {
+    out_matched_heading.clear();
+    out_error.clear();
+
+    if (!sd_mounted_ && !InitSdCard()) {
+        out_error = "未检测到 SD 卡，无法查找章节。";
+        return false;
+    }
+
+    std::string resolved = ResolveFilename(filename);
+    std::string filepath = std::string(MOUNT_POINT) + "/" + resolved;
+    FILE* fp = fopen(filepath.c_str(), "rb");
+    if (!fp) {
+        out_error = "找不到小说文件：" + filename;
+        return false;
+    }
+
+    std::string query = TrimWhitespace(chapter_query);
+    if (query.empty()) {
+        fclose(fp);
+        out_error = "请提供要跳转的章节名或章节号。";
+        return false;
+    }
+
+    const int target_num = ExtractChapterNumber(query);
+    const std::string arabic_str = target_num > 0 ? std::to_string(target_num) : "";
+    const std::string cn_str = target_num > 0 ? IntToChineseNum(target_num) : "";
+    const std::string low_query = ToLowerAsciiNovel(query);
+
+    // 使用 8KB 堆缓冲顺序扫描，每 128KB 主动让出 1 个 tick 防止触发看门狗超时
+    constexpr size_t kChunkSize = 8192;
+    std::vector<char> chunk(kChunkSize);
+    std::string line_buf;
+    line_buf.reserve(256);
+
+    long file_offset = 0;
+    long line_start_offset = 0;
+    bool checked_utf8 = false;
+    int chunks_read = 0;
+
+    long best_exact_offset = -1;
+    std::string best_exact_heading;
+    long best_kw_heading_offset = -1;
+    std::string best_kw_heading;
+    long best_kw_any_offset = -1;
+    std::string best_kw_any_heading;
+
+    auto process_line = [&](const std::string& raw_line, long start_off) -> bool {
+        std::string trimmed = TrimWhitespace(raw_line);
+        if (trimmed.empty()) return false;
+
+        // 1. 章节号精确匹配（第25章 / 第二十五回 / Chapter 25 / 25.）
+        if (target_num > 0 && LineMatchesChapterNumber(trimmed, target_num, arabic_str, cn_str)) {
+            best_exact_offset = start_off;
+            best_exact_heading = trimmed;
+            return true;  // 命中精确章节号立即结束扫描
+        }
+
+        // 2. 关键词匹配（如 "土木堡之变" / "序章" / "楔子" / 完整章名）
+        if (trimmed.size() <= 128) {
+            std::string low_line = ToLowerAsciiNovel(trimmed);
+            if (low_line.find(low_query) != std::string::npos) {
+                if (best_kw_heading_offset < 0 &&
+                    (IsChapterHeadingLine(trimmed) || trimmed.size() <= 64)) {
+                    best_kw_heading_offset = start_off;
+                    best_kw_heading = trimmed;
+                    if (target_num == 0 && IsChapterHeadingLine(trimmed)) {
+                        return true;  // 纯关键词且命中章节标题行，立即结束
+                    }
+                } else if (best_kw_any_offset < 0) {
+                    best_kw_any_offset = start_off;
+                    best_kw_any_heading = query;
                 }
             }
         }
-        valid_len = best_cut;
+        return false;
+    };
+
+    bool found_immediate = false;
+    while (!found_immediate) {
+        size_t n = fread(chunk.data(), 1, kChunkSize, fp);
+        if (n == 0) break;
+
+        if (!checked_utf8) {
+            checked_utf8 = true;
+            size_t check_start = (n >= 3 &&
+                                  static_cast<unsigned char>(chunk[0]) == 0xEF &&
+                                  static_cast<unsigned char>(chunk[1]) == 0xBB &&
+                                  static_cast<unsigned char>(chunk[2]) == 0xBF) ? 3 : 0;
+            size_t check_len = std::min<size_t>(n - check_start, 512);
+            if (check_len > 0 && !IsLikelyValidUtf8(chunk.data() + check_start, check_len)) {
+                fclose(fp);
+                out_error = "这本小说不是 UTF-8 编码，请通过小智网页重新上传一次，网页会自动转码后再支持跳转章节。";
+                return false;
+            }
+        }
+
+        for (size_t i = 0; i < n; ++i) {
+            char c = chunk[i];
+            if (c == '\n') {
+                if (process_line(line_buf, line_start_offset)) {
+                    found_immediate = true;
+                    break;
+                }
+                line_buf.clear();
+                line_start_offset = file_offset + static_cast<long>(i) + 1;
+            } else if (c != '\r') {
+                if (line_buf.size() < 256) {
+                    line_buf.push_back(c);
+                }
+            }
+        }
+
+        file_offset += static_cast<long>(n);
+        if (++chunks_read % 16 == 0) {
+            vTaskDelay(1);
+        }
     }
 
-    if (!IsLikelyValidUtf8(buf.data() + start_pos, valid_len - start_pos)) {
-        auto_reading_ = false;
-        pending_next_page_ = false;
+    if (!found_immediate && !line_buf.empty()) {
+        process_line(line_buf, line_start_offset);
+    }
+    fclose(fp);
+
+    long matched_offset = -1;
+    std::string matched_heading;
+    if (best_exact_offset >= 0) {
+        matched_offset = best_exact_offset;
+        matched_heading = best_exact_heading;
+    } else if (best_kw_heading_offset >= 0) {
+        matched_offset = best_kw_heading_offset;
+        matched_heading = best_kw_heading;
+    } else if (best_kw_any_offset >= 0) {
+        matched_offset = best_kw_any_offset;
+        matched_heading = best_kw_any_heading;
+    }
+
+    if (matched_offset < 0) {
+        out_error = "在《" + CleanBookTitle(resolved) + "》中没有找到“" + query + "”，可以换个章节号或关键词再试试。";
+        return false;
+    }
+
+    SaveBookmark(resolved, matched_offset);
+    if (!matched_heading.empty()) {
+        SaveChapterName(resolved, matched_heading);
+    }
+    {
+        std::lock_guard<std::mutex> lock(state_mtx_);
+        current_book_ = resolved;
+        current_chapter_ = matched_heading;
+    }
+    out_matched_heading = matched_heading;
+    ESP_LOGI(TAG, "Jumped %s -> '%s' at offset %ld", resolved.c_str(),
+             matched_heading.c_str(), matched_offset);
+    return true;
+}
+
+std::string SdNovelManager::ReadNextPage(const std::string& filename, bool update_display) {
+    if (!sd_mounted_ && !InitSdCard()) return "未检测到 SD 卡。";
+
+    std::string resolved = ResolveFilename(filename);
+    std::string filepath = std::string(MOUNT_POINT) + "/" + resolved;
+    FILE* fp = fopen(filepath.c_str(), "rb");
+    if (!fp) return "找不到小说文件：" + filename;
+
+    long offset = LoadBookmark(resolved);
+    constexpr size_t kWindowBytes = 1024;
+    std::string buf(kWindowBytes, '\0');
+    size_t read_len = 0;
+    size_t start_pos = 0;
+
+    // 迭代跳过连续纯空行窗口，避免递归调用风险
+    while (true) {
+        fseek(fp, offset, SEEK_SET);
+        read_len = fread(buf.data(), 1, kWindowBytes, fp);
+        if (read_len == 0) {
+            fclose(fp);
+            StopReading(true);
+            return "这本小说已经全部读完了。";
+        }
+        start_pos = 0;
+        if (offset == 0 && read_len >= 3 &&
+            static_cast<unsigned char>(buf[0]) == 0xEF &&
+            static_cast<unsigned char>(buf[1]) == 0xBB &&
+            static_cast<unsigned char>(buf[2]) == 0xBF) {
+            start_pos = 3;
+        }
+        while (start_pos < read_len && (buf[start_pos] == '\r' || buf[start_pos] == '\n')) {
+            start_pos++;
+        }
+        if (start_pos < read_len) {
+            break;
+        }
+        offset += static_cast<long>(read_len);
+    }
+    fclose(fp);
+
+    // 去掉窗口末尾可能被切断的不完整多字节 UTF-8 字符
+    size_t safe_len = read_len;
+    if (read_len == kWindowBytes) {
+        while (safe_len > start_pos &&
+               (static_cast<unsigned char>(buf[safe_len - 1]) & 0xC0) == 0x80) {
+            safe_len--;
+        }
+        if (safe_len > start_pos &&
+            (static_cast<unsigned char>(buf[safe_len - 1]) & 0x80) != 0) {
+            safe_len--;
+        }
+        if (safe_len <= start_pos) safe_len = read_len;
+    }
+
+    if (!IsLikelyValidUtf8(buf.data() + start_pos, safe_len - start_pos)) {
+        StopReading(true);
         return "这本小说不是 UTF-8 编码，请通过小智网页重新上传一次，网页会自动帮您转码。";
     }
 
-    SaveBookmark(filename, offset + static_cast<long>(valid_len));
-    return buf.substr(start_pos, valid_len - start_pos);
+    // 按 240x320 屏宽 224px (14 个 16px 全角汉字 = 28 半角单位)、最多 12 行精确计算断点
+    constexpr int kMaxColUnits = 28;
+    constexpr int kMaxVisualLines = 12;
+    constexpr int kMinCutLines = 7;
+
+    int lines = 1;
+    int col = 0;
+    size_t limit_pos = safe_len;
+    size_t best_punct_pos = 0;
+    size_t best_newline_pos = 0;
+    bool prev_was_nl = false;
+
+    size_t i = start_pos;
+    while (i < safe_len) {
+        unsigned char c = static_cast<unsigned char>(buf[i]);
+        size_t clen = Utf8CharLen(c);
+        if (i + clen > safe_len) break;
+
+        if (c == '\r') {
+            i += 1;
+            continue;
+        }
+        if (c == '\n') {
+            if (!prev_was_nl) {
+                if (lines >= kMinCutLines) {
+                    best_newline_pos = i + 1;
+                }
+                lines++;
+                col = 0;
+                prev_was_nl = true;
+                if (lines > kMaxVisualLines) {
+                    limit_pos = i + 1;
+                    break;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        prev_was_nl = false;
+        int w = (clen >= 3) ? 2 : 1;
+        if (col + w > kMaxColUnits) {
+            lines++;
+            col = 0;
+            if (lines > kMaxVisualLines) {
+                limit_pos = i;
+                break;
+            }
+        }
+        col += w;
+
+        // 记录 7~12 行范围内的自然句尾标点，避免半句话被切断
+        if (lines >= kMinCutLines) {
+            if (clen == 3) {
+                unsigned char b1 = static_cast<unsigned char>(buf[i + 1]);
+                unsigned char b2 = static_cast<unsigned char>(buf[i + 2]);
+                bool is_end_punct =
+                    (c == 0xE3 && b1 == 0x80 && b2 == 0x82) ||  // 。
+                    (c == 0xEF && b1 == 0xBC && (b2 == 0x81 || b2 == 0x9F || b2 == 0x9B)) ||  // ！ ？ ；
+                    (c == 0xE2 && b1 == 0x80 && b2 == 0x9D);    // ”
+                if (is_end_punct) {
+                    best_punct_pos = i + 3;
+                }
+            } else if (clen == 1 && (c == '.' || c == '!' || c == '?' || c == ';')) {
+                best_punct_pos = i + 1;
+            }
+        }
+        i += clen;
+    }
+
+    size_t cut_pos = limit_pos;
+    if (limit_pos < safe_len) {
+        if (best_punct_pos > start_pos) {
+            cut_pos = best_punct_pos;
+        } else if (best_newline_pos > start_pos) {
+            cut_pos = best_newline_pos;
+        }
+    }
+    if (cut_pos <= start_pos) {
+        cut_pos = std::min(safe_len, start_pos + 360);
+    }
+
+    // 整理屏幕展示文本（去掉 \r，合并多余连续空行）并同步扫描本页内是否出现新章节标题
+    std::string page_text;
+    page_text.reserve(cut_pos - start_pos);
+    std::string cur_line;
+    std::string detected_chapter;
+    bool last_nl = false;
+
+    for (size_t p = start_pos; p < cut_pos; ++p) {
+        char ch = buf[p];
+        if (ch == '\r') continue;
+        if (ch == '\n') {
+            if (!cur_line.empty() && IsChapterHeadingLine(cur_line)) {
+                detected_chapter = TrimWhitespace(cur_line);
+            }
+            cur_line.clear();
+            if (!last_nl) {
+                page_text.push_back('\n');
+                last_nl = true;
+            }
+        } else {
+            last_nl = false;
+            page_text.push_back(ch);
+            if (cur_line.size() < 128) cur_line.push_back(ch);
+        }
+    }
+    if (!cur_line.empty() && IsChapterHeadingLine(cur_line)) {
+        detected_chapter = TrimWhitespace(cur_line);
+    }
+    while (!page_text.empty() && (page_text.back() == '\n' || page_text.back() == ' ')) {
+        page_text.pop_back();
+    }
+
+    // 更新当前书名与章节名（持久化到 .chap，下次断点续读也能立即显示章节）
+    std::string chapter_for_ui;
+    {
+        std::lock_guard<std::mutex> lock(state_mtx_);
+        if (current_book_ != resolved) {
+            current_book_ = resolved;
+            current_chapter_.clear();
+        }
+        if (!detected_chapter.empty()) {
+            current_chapter_ = detected_chapter;
+        } else if (current_chapter_.empty()) {
+            current_chapter_ = LoadChapterName(resolved);
+        }
+        chapter_for_ui = current_chapter_;
+    }
+    if (!detected_chapter.empty()) {
+        SaveChapterName(resolved, detected_chapter);
+    }
+
+    SaveBookmark(resolved, offset + static_cast<long>(cut_pos));
+
+    if (update_display) {
+        reading_session_.store(true);
+        std::string footer = BuildFooterText(resolved, chapter_for_ui);
+        std::string body_copy = page_text;
+        Application::GetInstance().Schedule([footer = std::move(footer), body = std::move(body_copy)]() {
+            auto display = Board::GetInstance().GetDisplay();
+            if (display && SdNovelManager::GetInstance().IsReadingSession()) {
+                display->ShowNovelPage(footer, body);
+            }
+        });
+    }
+
+    return page_text;
 }
 
 void SdNovelManager::SetAutoRead(bool enable, const std::string& filename) {
-    auto_reading_ = enable;
-    if (!enable) pending_next_page_ = false;
-    if (!filename.empty()) current_book_ = filename;
+    auto_reading_.store(enable);
+    if (!enable) {
+        pending_next_page_.store(false);
+    }
+    if (!filename.empty()) {
+        std::string resolved = ResolveFilename(filename);
+        std::lock_guard<std::mutex> lock(state_mtx_);
+        if (current_book_ != resolved) {
+            current_book_ = resolved;
+            current_chapter_ = LoadChapterName(resolved);
+        }
+    }
+}
+
+void SdNovelManager::StopReading(bool hide_ui) {
+    auto_reading_.store(false);
+    pending_next_page_.store(false);
+    bool was_reading = reading_session_.exchange(false);
+    if (hide_ui) {
+        Application::GetInstance().Schedule([was_reading]() {
+            auto display = Board::GetInstance().GetDisplay();
+            if (display && (was_reading || display->IsNovelPageVisible())) {
+                display->HideNovelPage();
+            }
+        });
+    }
 }

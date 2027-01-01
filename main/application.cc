@@ -209,6 +209,7 @@ void Application::Initialize() {
             Property("page", kPropertyTypeInteger, 1, 1, 20),
         }),
         [](const PropertyList& properties) -> ReturnValue {
+            SdNovelManager::GetInstance().StopReading(true);
             auto view = properties["view"].value<std::string>();
             int page = properties["page"].value<int>();
             return StockAssistant::GetInstance().QueryOverview(view, page);
@@ -226,6 +227,7 @@ void Application::Initialize() {
             Property("strategy", kPropertyTypeString, std::string("")),
         }),
         [](const PropertyList& properties) -> ReturnValue {
+            SdNovelManager::GetInstance().StopReading(true);
             auto stock = properties["stock"].value<std::string>();
             auto detail = properties["detail"].value<std::string>();
             auto strategy = properties["strategy"].value<std::string>();
@@ -341,6 +343,10 @@ void Application::Run() {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
 
         if (bits & MAIN_EVENT_ERROR) {
+            StopVoiceTailTimers();
+            pending_listening_start_ = false;
+            SdNovelManager::GetInstance().StopReading(false);
+            Board::GetInstance().GetDisplay()->HideNovelPage();
             CancelTts();
             if (GetDeviceState() == kDeviceStateNotifying) {
                 StopNotification();
@@ -445,9 +451,14 @@ void Application::Run() {
             AlarmManager::GetInstance().OnClockTick();
             if (AlarmManager::GetInstance().IsRinging()) {
                 WakeScreen();
+                if (SdNovelManager::GetInstance().IsReadingSession()) {
+                    SdNovelManager::GetInstance().StopReading(false);
+                    Board::GetInstance().GetDisplay()->HideNovelPage();
+                }
             } else if (GetDeviceState() != kDeviceStateIdle ||
-                       SdNovelManager::GetInstance().IsAutoReading()) {
-                // 对话中或自动连播小说时不累计息屏时间（也不打断用户手动关屏）
+                       SdNovelManager::GetInstance().IsAutoReading() ||
+                       SdNovelManager::GetInstance().IsReadingSession()) {
+                // 对话中或小说阅读中不累计息屏时间（也不打断用户手动关屏）
                 screen_idle_seconds_ = 0;
             } else if (!screen_off_ && screen_timeout_min_ > 0) {
                 uint32_t limit_sec = static_cast<uint32_t>(screen_timeout_min_) * 60;
@@ -505,6 +516,11 @@ void Application::HandleNetworkConnectedEvent() {
 }
 
 void Application::HandleNetworkDisconnectedEvent() {
+    StopVoiceTailTimers();
+    pending_listening_start_ = false;
+    SdNovelManager::GetInstance().StopReading(false);
+    Board::GetInstance().GetDisplay()->HideNovelPage();
+
     // Close current conversation when network disconnected
     auto state = GetDeviceState();
     if (state == kDeviceStateNotifying) {
@@ -784,13 +800,16 @@ void Application::InitializeProtocol() {
 
     protocol_->OnAudioChannelClosed([this, &board]() {
         CancelTts();
-        SdNovelManager::GetInstance().SetAutoRead(false);
+        SdNovelManager::GetInstance().StopReading(false);
         if (!MusicPlayer::GetInstance().IsPlaying()) {
             board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         }
         Schedule([this]() {
+            StopVoiceTailTimers();
+            pending_listening_start_ = false;
+            auto display = Board::GetInstance().GetDisplay();
+            display->HideNovelPage();
             if (!MusicPlayer::GetInstance().IsPlaying()) {
-                auto display = Board::GetInstance().GetDisplay();
                 display->SetChatMessage("system", "");
             }
             SetDeviceState(kDeviceStateIdle);
@@ -845,6 +864,9 @@ void Application::InitializeProtocol() {
             if (strcmp(state->valuestring, "start") == 0) {
                 const auto epoch = BeginTts();
                 Schedule([this, epoch]() {
+                    // 新一轮播报开始时清掉旧的尾音延时定时器，防止状态竞态
+                    StopVoiceTailTimers();
+                    pending_listening_start_ = false;
                     {
                         std::lock_guard<std::mutex> lock(tts_buffer_mutex_);
                         if (epoch != tts_epoch_ || !tts_start_pending_) {
@@ -943,6 +965,11 @@ void Application::InitializeProtocol() {
                     }
                     Schedule([display, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
+                        if (SdNovelManager::GetInstance().IsReadingSession()) {
+                            // 模式二中用户开口说话时，退出小说全屏并将用户的话正常显示在彩屏上
+                            SdNovelManager::GetInstance().StopReading(false);
+                            display->HideNovelPage();
+                        }
                         display->AddTextGlyphs(glyphs, bpp);
                         display->SetChatMessage("user", message.c_str());
                     });
@@ -972,7 +999,12 @@ void Application::InitializeProtocol() {
                 }
             }
         } else if (strcmp(type->valuestring, "alert") == 0) {
-            SdNovelManager::GetInstance().SetAutoRead(false);
+            SdNovelManager::GetInstance().StopReading(false);
+            Schedule([this]() {
+                StopVoiceTailTimers();
+                pending_listening_start_ = false;
+                Board::GetInstance().GetDisplay()->HideNovelPage();
+            });
             auto status = cJSON_GetObjectItem(root, "status");
             auto message = cJSON_GetObjectItem(root, "message");
             auto emotion = cJSON_GetObjectItem(root, "emotion");
@@ -1033,7 +1065,9 @@ void Application::ShowActivationCode(const std::string& code, const std::string&
 void Application::Alert(const char* status, const char* message, const char* emotion,
                         const std::string_view& sound) {
     ESP_LOGW(TAG, "Alert [%s] %s: %s", emotion, status, message);
+    SdNovelManager::GetInstance().StopReading(false);
     auto display = Board::GetInstance().GetDisplay();
+    display->HideNovelPage();
     display->SetStatus(status);
     display->SetEmotion(emotion);
     display->SetChatMessage("system", message);
@@ -1112,11 +1146,16 @@ std::string Application::SetScreenTimeout(int minutes) {
 
 void Application::HandleToggleChatEvent() {
     WakeScreen();
+    StopVoiceTailTimers();
+    pending_listening_start_ = false;
+
     if (AlarmManager::GetInstance().IsRinging()) {
         AlarmManager::GetInstance().StopRinging();
         return;
     }
-    SdNovelManager::GetInstance().SetAutoRead(false);
+    SdNovelManager::GetInstance().StopReading(false);
+    Board::GetInstance().GetDisplay()->HideNovelPage();
+    StockAssistant::GetInstance().ClearCard();
     MusicPlayer::GetInstance().Stop();
     auto state = GetDeviceState();
 
@@ -1183,6 +1222,13 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
 
 void Application::HandleStartListeningEvent() {
     WakeScreen();
+    StopVoiceTailTimers();
+    pending_listening_start_ = false;
+    SdNovelManager::GetInstance().StopReading(false);
+    Board::GetInstance().GetDisplay()->HideNovelPage();
+    StockAssistant::GetInstance().ClearCard();
+    MusicPlayer::GetInstance().Stop();
+
     auto state = GetDeviceState();
 
     if (state == kDeviceStateNotifying) {
@@ -1237,6 +1283,8 @@ void Application::HandleStopListeningEvent() {
 
 void Application::HandleWakeWordDetectedEvent() {
     WakeScreen();
+    StopVoiceTailTimers();
+    pending_listening_start_ = false;
     if (!protocol_) {
         return;
     }
@@ -1249,7 +1297,11 @@ void Application::HandleWakeWordDetectedEvent() {
         }
     }
 
-    SdNovelManager::GetInstance().SetAutoRead(false);
+    // 语音唤醒瞬间立即中止小说自动连播并退出全屏阅读界面，同时清掉股票卡片
+    SdNovelManager::GetInstance().StopReading(false);
+    auto display = Board::GetInstance().GetDisplay();
+    display->HideNovelPage();
+    StockAssistant::GetInstance().ClearCard();
     MusicPlayer::GetInstance().PauseForVoice();
 
     auto state = GetDeviceState();
@@ -1267,14 +1319,16 @@ void Application::HandleWakeWordDetectedEvent() {
         while (audio_service_.PopPacketFromSendQueue())
             ;
 
-    if (state == kDeviceStateListening) {
-        protocol_->SendStartListening(GetDefaultListeningMode());
-        audio_service_.EnableVoiceProcessing(true);
-        audio_service_.ResetDecoder();
-        audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
-        // Re-enable wake word detection as it was stopped by the detection itself
-        audio_service_.EnableWakeWordDetection(true);
-    } else {
+        if (state == kDeviceStateListening) {
+            protocol_->SendStartListening(GetDefaultListeningMode());
+            audio_service_.EnableVoiceProcessing(true);
+            audio_service_.ResetDecoder();
+            audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+            // Re-enable wake word detection as it was stopped by the detection itself
+            audio_service_.EnableWakeWordDetection(true);
+            display->SetStatus(Lang::Strings::LISTENING);
+            display->SetEmotion("neutral");
+        } else {
             // Play popup sound and start listening again
             play_popup_on_listening_ = true;
             SetListeningMode(GetDefaultListeningMode());
@@ -1368,6 +1422,10 @@ void Application::HandleStateChangedEvent() {
     switch (new_state) {
         case kDeviceStateUnknown:
         case kDeviceStateIdle:
+            if (SdNovelManager::GetInstance().IsReadingSession()) {
+                SdNovelManager::GetInstance().StopReading(false);
+                display->HideNovelPage();
+            }
             if (last_error_message_.empty()) {
                 display->SetStatus(Lang::Strings::STANDBY);
                 if (!MusicPlayer::GetInstance().IsPlaying()) {
@@ -1383,9 +1441,14 @@ void Application::HandleStateChangedEvent() {
             display->SetEmotion("neutral");
             display->SetChatMessage("system", "");
             break;
-        case kDeviceStateListening:
-            display->SetStatus(Lang::Strings::LISTENING);
-            display->SetEmotion("neutral");
+        case kDeviceStateListening: {
+            // 模式一自动翻页间隙：保持上一页整页画面和朗读状态，不跳出“聆听中”或重绘表情
+            bool auto_flipping = SdNovelManager::GetInstance().IsAutoReading() &&
+                                 SdNovelManager::GetInstance().IsPendingNextPage();
+            if (!auto_flipping) {
+                display->SetStatus(Lang::Strings::LISTENING);
+                display->SetEmotion("neutral");
+            }
 
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
@@ -1410,6 +1473,7 @@ void Application::HandleStateChangedEvent() {
                 ConfigureWakeWordForListening();
             }
             break;
+        }
         case kDeviceStateSpeaking:
             display->SetStatus(Lang::Strings::SPEAKING);
             break;
@@ -1515,7 +1579,8 @@ void Application::StartListeningAudio() {
         return;
     }
 
-    if (SdNovelManager::GetInstance().ConsumePendingNextPage()) {
+    if (SdNovelManager::GetInstance().ConsumePendingNextPage() &&
+        SdNovelManager::GetInstance().IsAutoReading()) {
         audio_service_.EnableVoiceProcessing(false);
         audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
         protocol_->SendWakeWordDetected("读下一页");
@@ -1552,6 +1617,8 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
     }
 
     auto& board = Board::GetInstance();
+    SdNovelManager::GetInstance().StopReading(false);
+    board.GetDisplay()->HideNovelPage();
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
     audio_service_.EnableVoiceProcessing(false);
     audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
@@ -1642,9 +1709,11 @@ void Application::CancelTts() {
 }
 
 void Application::AbortSpeaking(AbortReason reason) {
-    SdNovelManager::GetInstance().SetAutoRead(false);
+    StopVoiceTailTimers();
+    pending_listening_start_ = false;
+    SdNovelManager::GetInstance().StopReading(false);
+    Board::GetInstance().GetDisplay()->HideNovelPage();
     CancelTts();
-    SdNovelManager::GetInstance().SetAutoRead(false);
     MusicPlayer::GetInstance().Stop();
     ESP_LOGI(TAG, "Abort speaking");
     aborted_ = true;
@@ -1841,6 +1910,8 @@ void Application::ResetProtocol() {
         if (GetDeviceState() == kDeviceStateNotifying) {
             StopNotification();
         }
+        SdNovelManager::GetInstance().StopReading(false);
+        Board::GetInstance().GetDisplay()->HideNovelPage();
         // Close audio channel if opened
         if (protocol_ && protocol_->IsAudioChannelOpened()) {
             protocol_->CloseAudioChannel();

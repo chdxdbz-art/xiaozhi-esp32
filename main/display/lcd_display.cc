@@ -426,9 +426,9 @@ void LcdDisplay::SetupNovelOverlay(lv_obj_t* screen) {
 
     constexpr int kFooterScale = 205;  // 205 / 256 ~= 0.80x
     const int top_offset = text_font->line_height + lvgl_theme->spacing(4) + 2;
-    const int panel_h = std::max(80, height_ - top_offset);
-    const int footer_h = std::max(22, (text_font->line_height * kFooterScale) / 256 + 6);
-    const int body_h = std::max(40, panel_h - footer_h - 6);
+    const int panel_h = std::max<int>(80, height_ - top_offset);
+    const int footer_h = std::max<int>(22, static_cast<int>((text_font->line_height * kFooterScale) / 256 + 6));
+    const int body_h = std::max<int>(40, panel_h - footer_h - 6);
 
     novel_panel_ = lv_obj_create(screen);
     lv_obj_set_pos(novel_panel_, 0, top_offset);
@@ -1648,9 +1648,9 @@ void LcdDisplay::SetTheme(Theme* theme) {
     if (novel_panel_ != nullptr) {
         constexpr int kFooterScale = 205;
         const int top_offset = text_font->line_height + lvgl_theme->spacing(4) + 2;
-        const int panel_h = std::max(80, height_ - top_offset);
-        const int footer_h = std::max(22, (text_font->line_height * kFooterScale) / 256 + 6);
-        const int body_h = std::max(40, panel_h - footer_h - 6);
+        const int panel_h = std::max<int>(80, height_ - top_offset);
+        const int footer_h = std::max<int>(22, static_cast<int>((text_font->line_height * kFooterScale) / 256 + 6));
+        const int body_h = std::max<int>(40, panel_h - footer_h - 6);
 
         lv_obj_set_pos(novel_panel_, 0, top_offset);
         lv_obj_set_size(novel_panel_, width_, panel_h);

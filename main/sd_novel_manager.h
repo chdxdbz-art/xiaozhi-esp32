@@ -1,3 +1,4 @@
+// Final release: novel 3-screen auto-flip + resume auto-read + SD CRC32
 #ifndef SD_NOVEL_MANAGER_H
 #define SD_NOVEL_MANAGER_H
 
@@ -40,7 +41,8 @@ public:
     void CommitBatchBookmark();
 
     // 自动连播与阅读会话状态控制
-    void SetAutoRead(bool enable, const std::string& filename = "");
+    void SetAutoRead(bool enable, const std::string& filename = "", bool update_preference = true);
+    void ResumeAutoReadIfPreferred();
     void StopReading(bool hide_ui = true);
 
     bool IsAutoReading() const { return auto_reading_.load(); }
@@ -68,6 +70,7 @@ private:
 
     bool sd_mounted_ = false;
     std::atomic<bool> auto_reading_{false};
+    std::atomic<bool> preferred_auto_mode_{true};
     std::atomic<bool> reading_session_{false};
     std::atomic<bool> pending_next_page_{false};
     mutable std::mutex state_mtx_;

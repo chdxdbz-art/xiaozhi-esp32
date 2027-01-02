@@ -53,9 +53,9 @@ static const char* UPLOAD_HTML = R"rawliteral(
 </head>
 <body>
   <div class="card">
-    <h3>1. 批量上传小说 (.txt) / 歌曲 (.mp3) 到 SD 卡</h3>
-    <p>支持一次多选多个文件排队上传；<b>.txt 小说会自动识别 GBK/UTF-16 并转为 UTF-8</b>（免手动另存，上传期间请勿刷新）：</p>
-    <input type="file" id="file" accept=".txt,.mp3" multiple style="margin:8px 0;width:100%">
+    <h3>1. 批量上传小说 / 歌曲 / 歌词 / 封面到 SD 卡</h3>
+    <p>支持多选 <code>.txt</code> / <code>.mp3</code> / <code>.lrc</code> / <code>.png</code> / <code>.jpg</code>：<b>.txt/.lrc 自动转 UTF-8</b>；<b>上传 .mp3 时自动提取内嵌封面转 PNG 及内嵌歌词</b>（上传期间请勿刷新）：</p>
+    <input type="file" id="file" accept=".txt,.mp3,.lrc,.png,.jpg,.jpeg" multiple style="margin:8px 0;width:100%">
     <button id="up_btn" onclick="uploadFile()">开始上传</button>
     <div id="up_bar_wrap" style="display:none;background:#e0e0e0;border-radius:4px;height:8px;overflow:hidden;margin:10px 0 4px">
       <div id="up_bar" style="background:#1976d2;height:100%;width:0%;transition:width .15s"></div>
@@ -89,24 +89,49 @@ static const char* UPLOAD_HTML = R"rawliteral(
   </div>
 
 <script>
-function uploadSingleFile(blob, filename, onProgress) {
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+async function calcBlobCrc32Hex(blob) {
+  const buf = await blob.arrayBuffer();
+  const u8 = new Uint8Array(buf);
+  let crc = 0xFFFFFFFF;
+  for (let i = 0; i < u8.length; i++) {
+    crc = CRC_TABLE[(crc ^ u8[i]) & 0xFF] ^ (crc >>> 8);
+  }
+  return ((crc ^ 0xFFFFFFFF) >>> 0).toString(16).padStart(8, '0');
+}
+
+function uploadSingleFile(blob, filename, crcHex, onProgress, onVerifying) {
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/upload?name=' + encodeURIComponent(filename), true);
+    xhr.open('POST', '/upload?name=' + encodeURIComponent(filename) + '&crc=' + crcHex, true);
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && e.total > 0) {
         onProgress(e.loaded / e.total);
+        if (e.loaded >= e.total && onVerifying) onVerifying();
       }
     };
-    xhr.onload = () => resolve(xhr.status >= 200 && xhr.status < 300);
-    xhr.onerror = () => resolve(false);
-    xhr.ontimeout = () => resolve(false);
+    xhr.onload = () => resolve({
+      ok: xhr.status >= 200 && xhr.status < 300,
+      msg: xhr.responseText || ('HTTP ' + xhr.status)
+    });
+    xhr.onerror = () => resolve({ ok: false, msg: '网络中断' });
+    xhr.ontimeout = () => resolve({ ok: false, msg: '上传超时' });
     xhr.send(blob);
   });
 }
 
 async function ensureUtf8Txt(file) {
-  if (!file.name.toLowerCase().endsWith('.txt')) {
+  const low = file.name.toLowerCase();
+  if (!low.endsWith('.txt') && !low.endsWith('.lrc')) {
     return { blob: file, converted: '' };
   }
   const buf = await file.arrayBuffer();
@@ -142,6 +167,198 @@ async function ensureUtf8Txt(file) {
   return { blob: new Blob([text], { type: 'text/plain;charset=utf-8' }), converted: 'GBK→UTF-8' };
 }
 
+function stripExt(name) {
+  const idx = name.lastIndexOf('.');
+  return idx > 0 ? name.slice(0, idx) : name;
+}
+
+function readSynchsafe(b, off) {
+  return ((b[off] & 0x7F) << 21) | ((b[off + 1] & 0x7F) << 14) | ((b[off + 2] & 0x7F) << 7) | (b[off + 3] & 0x7F);
+}
+
+function readUint32BE(b, off) {
+  return ((b[off] << 24) | (b[off + 1] << 16) | (b[off + 2] << 8) | b[off + 3]) >>> 0;
+}
+
+function deunsync(u8) {
+  const out = [];
+  for (let i = 0; i < u8.length; i++) {
+    out.push(u8[i]);
+    if (u8[i] === 0xFF && i + 1 < u8.length && u8[i + 1] === 0x00) i++;
+  }
+  return new Uint8Array(out);
+}
+
+function decodeId3Text(bytes, enc) {
+  if (!bytes || !bytes.length) return '';
+  if (enc === 1) {
+    if (bytes.length >= 2 && bytes[0] === 0xFE && bytes[1] === 0xFF) {
+      return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+    }
+    if (bytes.length >= 2 && bytes[0] === 0xFF && bytes[1] === 0xFE) {
+      return new TextDecoder('utf-16le').decode(bytes.subarray(2));
+    }
+    return new TextDecoder('utf-16le').decode(bytes);
+  }
+  if (enc === 2) return new TextDecoder('utf-16be').decode(bytes);
+  if (enc === 3) return new TextDecoder('utf-8').decode(bytes);
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch (e) {}
+  try { return new TextDecoder('gb18030').decode(bytes); } catch (e) {
+    return new TextDecoder('latin1').decode(bytes);
+  }
+}
+
+function skipId3ZeroString(u8, pos, enc) {
+  if (enc === 1 || enc === 2) {
+    while (pos + 1 < u8.length) {
+      if (u8[pos] === 0 && u8[pos + 1] === 0) return pos + 2;
+      pos += 2;
+    }
+    return u8.length;
+  }
+  while (pos < u8.length) {
+    if (u8[pos] === 0) return pos + 1;
+    pos++;
+  }
+  return u8.length;
+}
+
+function findImgMagic(u8, start) {
+  for (let i = Math.max(0, start); i + 3 < u8.length; i++) {
+    if (u8[i] === 0xFF && u8[i + 1] === 0xD8 && u8[i + 2] === 0xFF) return { off: i, mime: 'image/jpeg' };
+    if (u8[i] === 0x89 && u8[i + 1] === 0x50 && u8[i + 2] === 0x4E && u8[i + 3] === 0x47) return { off: i, mime: 'image/png' };
+  }
+  return null;
+}
+
+async function extractMp3Meta(file) {
+  const headSize = Math.min(file.size, 4 * 1024 * 1024);
+  const bytes = new Uint8Array(await file.slice(0, headSize).arrayBuffer());
+  if (bytes.length < 10 || bytes[0] !== 0x49 || bytes[1] !== 0x44 || bytes[2] !== 0x33) {
+    return { coverBlob: null, lrcText: '' };
+  }
+  const ver = bytes[3];
+  const flags = bytes[5];
+  const tagSize = readSynchsafe(bytes, 6);
+  const tagEnd = Math.min(bytes.length, 10 + tagSize);
+  let pos = 10;
+  let tagData = bytes.subarray(0, tagEnd);
+  if (ver === 3 && (flags & 0x80)) {
+    const body = deunsync(bytes.subarray(10, tagEnd));
+    tagData = new Uint8Array(10 + body.length);
+    tagData.set(bytes.subarray(0, 10), 0);
+    tagData.set(body, 10);
+  }
+  if (flags & 0x40) {
+    if (ver === 3 && pos + 4 <= tagData.length) {
+      pos += 4 + readUint32BE(tagData, pos);
+    } else if (ver === 4 && pos + 4 <= tagData.length) {
+      pos += readSynchsafe(tagData, pos);
+    }
+  }
+
+  let coverBlob = null;
+  let coverPriority = -1;
+  let lrcText = '';
+
+  while (pos + (ver === 2 ? 6 : 10) <= tagData.length) {
+    if (tagData[pos] === 0) break;
+    let fid = '', fsize = 0, fflags2 = 0, hdrLen = 10;
+    if (ver === 2) {
+      hdrLen = 6;
+      fid = String.fromCharCode(tagData[pos], tagData[pos + 1], tagData[pos + 2]);
+      fsize = (tagData[pos + 3] << 16) | (tagData[pos + 4] << 8) | tagData[pos + 5];
+    } else {
+      fid = String.fromCharCode(tagData[pos], tagData[pos + 1], tagData[pos + 2], tagData[pos + 3]);
+      if (!/^[A-Z0-9]{4}$/.test(fid)) break;
+      fsize = (ver === 4) ? readSynchsafe(tagData, pos + 4) : readUint32BE(tagData, pos + 4);
+      if (ver === 4 && (pos + 10 + fsize > tagData.length)) {
+        const rawSz = readUint32BE(tagData, pos + 4);
+        if (rawSz > 0 && pos + 10 + rawSz <= tagData.length) fsize = rawSz;
+      }
+      fflags2 = tagData[pos + 9];
+    }
+    pos += hdrLen;
+    if (fsize <= 0 || pos + fsize > tagData.length) break;
+
+    let frame = tagData.subarray(pos, pos + fsize);
+    pos += fsize;
+    if (ver === 4) {
+      if (fflags2 & 0x02) frame = deunsync(frame);
+      if (fflags2 & 0x01) frame = frame.subarray(4);
+    }
+
+    if ((fid === 'APIC' || fid === 'PIC') && frame.length > 16) {
+      const enc = frame[0];
+      let p = 1;
+      let mime = 'image/jpeg';
+      if (fid === 'PIC') {
+        const fmt = String.fromCharCode(frame[1], frame[2], frame[3]).toUpperCase();
+        if (fmt === 'PNG') mime = 'image/png';
+        p = 4;
+      } else {
+        const mEnd = skipId3ZeroString(frame, p, 0);
+        const mStr = new TextDecoder('ascii').decode(frame.subarray(p, Math.max(p, mEnd - 1))).trim().toLowerCase();
+        if (mStr.includes('png')) mime = 'image/png';
+        p = mEnd;
+      }
+      const picType = p < frame.length ? frame[p++] : 0;
+      p = skipId3ZeroString(frame, p, enc);
+      let imgBytes = frame.subarray(p);
+      const magic = findImgMagic(frame, Math.max(1, p - 4));
+      if (magic) {
+        imgBytes = frame.subarray(magic.off);
+        mime = magic.mime;
+      }
+      const prio = (picType === 3) ? 2 : 1;
+      if (imgBytes.length > 64 && prio > coverPriority) {
+        coverBlob = new Blob([imgBytes], { type: mime });
+        coverPriority = prio;
+      }
+    } else if ((fid === 'USLT' || fid === 'ULT') && !lrcText && frame.length > 6) {
+      const enc = frame[0];
+      let p = 4;
+      p = skipId3ZeroString(frame, p, enc);
+      const txt = decodeId3Text(frame.subarray(p), enc).trim();
+      if (/\[\d{1,2}:\d{2}/.test(txt)) {
+        lrcText = txt;
+      }
+    }
+  }
+  return { coverBlob, lrcText };
+}
+
+function convertImageToCoverPng(blob) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = async () => {
+      URL.revokeObjectURL(url);
+      const renderSize = (sz) => new Promise((res) => {
+        const canvas = document.createElement('canvas');
+        canvas.width = sz;
+        canvas.height = sz;
+        const ctx = canvas.getContext('2d');
+        const side = Math.min(img.width, img.height);
+        const sx = Math.floor((img.width - side) / 2);
+        const sy = Math.floor((img.height - side) / 2);
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, sz, sz);
+        canvas.toBlob((out) => res(out), 'image/png');
+      });
+      let png = await renderSize(140);
+      if (png && png.size > 68000) {
+        png = await renderSize(112);
+      }
+      resolve(png);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(null);
+    };
+    img.src = url;
+  });
+}
+
 async function uploadFile() {
   const input = document.getElementById('file');
   const files = Array.from(input.files || []);
@@ -156,49 +373,100 @@ async function uploadFile() {
   wrap.style.display = 'block';
   bar.style.width = '0%';
 
-  let okCount = 0;
+  const queue = [];
   let convCount = 0;
-  const failed = [];
-  const total = files.length;
+  let coverCount = 0;
+  let lrcCount = 0;
 
-  for (let i = 0; i < total; i++) {
+  for (let i = 0; i < files.length; i++) {
     const f = files[i];
-    let payload = f;
-    let tag = '';
-    if (f.name.toLowerCase().endsWith('.txt')) {
-      st.textContent = `正在检测编码 (${i + 1}/${total})：${f.name} ...`;
+    const low = f.name.toLowerCase();
+    if (low.endsWith('.txt') || low.endsWith('.lrc')) {
+      st.textContent = `正在检测编码：${f.name} ...`;
+      let payload = f, tag = '';
       try {
         const res = await ensureUtf8Txt(f);
         payload = res.blob;
-        if (res.converted) {
-          convCount++;
-          tag = ` [${res.converted}]`;
+        if (res.converted) { convCount++; tag = ` [${res.converted}]`; }
+      } catch (e) {}
+      queue.push({ name: f.name, blob: payload, tag });
+    } else if (low.endsWith('.png') || low.endsWith('.jpg') || low.endsWith('.jpeg')) {
+      st.textContent = `正在缩放封面为 PNG：${f.name} ...`;
+      const png = await convertImageToCoverPng(f);
+      if (png) {
+        coverCount++;
+        queue.push({ name: stripExt(f.name) + '.png', blob: png, tag: ' [封面PNG]' });
+      } else {
+        queue.push({ name: f.name, blob: f, tag: '' });
+      }
+    } else if (low.endsWith('.mp3')) {
+      queue.push({ name: f.name, blob: f, tag: '' });
+      st.textContent = `正在解析内嵌封面与歌词：${f.name} ...`;
+      try {
+        const meta = await extractMp3Meta(f);
+        const base = stripExt(f.name);
+        if (meta.coverBlob) {
+          const png = await convertImageToCoverPng(meta.coverBlob);
+          if (png) {
+            coverCount++;
+            queue.push({ name: base + '.png', blob: png, tag: ' [自动提取封面]' });
+          }
+        }
+        if (meta.lrcText) {
+          lrcCount++;
+          queue.push({
+            name: base + '.lrc',
+            blob: new Blob([meta.lrcText], { type: 'text/plain;charset=utf-8' }),
+            tag: ' [自动提取歌词]'
+          });
         }
       } catch (e) {}
+    } else {
+      queue.push({ name: f.name, blob: f, tag: '' });
     }
-    st.textContent = `正在上传 (${i + 1}/${total})：${f.name}${tag} ... 0%`;
-    const ok = await uploadSingleFile(payload, f.name, (ratio) => {
-      const filePct = Math.min(100, Math.round(ratio * 100));
-      const totalPct = Math.min(100, Math.round(((i + ratio) / total) * 100));
-      bar.style.width = totalPct + '%';
-      st.textContent = `正在上传 (${i + 1}/${total})：${f.name}${tag} ... ${filePct}%`;
-    });
-    if (ok) {
+  }
+
+  let okCount = 0;
+  const failed = [];
+  const total = queue.length;
+
+  for (let i = 0; i < total; i++) {
+    const item = queue[i];
+    st.textContent = `正在计算校验码 (${i + 1}/${total})：${item.name}${item.tag} ...`;
+    const crcHex = await calcBlobCrc32Hex(item.blob);
+    st.textContent = `正在上传 (${i + 1}/${total})：${item.name}${item.tag} ... 0%`;
+    const res = await uploadSingleFile(
+      item.blob, item.name, crcHex,
+      (ratio) => {
+        const filePct = Math.min(100, Math.round(ratio * 100));
+        const totalPct = Math.min(100, Math.round(((i + ratio) / total) * 100));
+        bar.style.width = totalPct + '%';
+        st.textContent = `正在上传 (${i + 1}/${total})：${item.name}${item.tag} ... ${filePct}%`;
+      },
+      () => {
+        st.textContent = `传输完成，正在校验 SD 卡写入数据 (${i + 1}/${total})：${item.name} ...`;
+      }
+    );
+    if (res.ok) {
       okCount++;
     } else {
-      failed.push(f.name);
+      failed.push(`${item.name}(${res.msg})`);
     }
     bar.style.width = Math.round(((i + 1) / total) * 100) + '%';
   }
 
   btn.disabled = false;
   btn.style.opacity = '1';
-  const convTip = convCount > 0 ? `（含自动转码 ${convCount} 本）` : '';
+  const extras = [];
+  if (convCount > 0) extras.push(`转码 ${convCount} 份`);
+  if (coverCount > 0) extras.push(`封面 ${coverCount} 张`);
+  if (lrcCount > 0) extras.push(`歌词 ${lrcCount} 份`);
+  const extraTip = extras.length ? `（含${extras.join('、')}）` : '';
   if (failed.length === 0) {
-    st.textContent = `全部上传完成：共 ${okCount} 个文件${convTip}`;
+    st.textContent = `全部上传并校验完成：共 ${okCount} 个文件${extraTip}`;
     input.value = '';
   } else {
-    st.textContent = `上传结束：成功 ${okCount} 个${convTip}，失败 ${failed.length} 个（${failed.join('、')}）`;
+    st.textContent = `上传结束：成功 ${okCount} 个${extraTip}，失败 ${failed.length} 个（${failed.join('、')}）`;
   }
   if (okCount > 0) loadFiles();
 }
@@ -257,6 +525,13 @@ async function saveStockMute() {
   } catch (e) {}
 }
 
+function fmtSize(bytes) {
+  if (typeof bytes !== 'number' || bytes < 0) return '';
+  if (bytes >= 1048576) return ' (' + (bytes / 1048576).toFixed(2) + ' MB)';
+  if (bytes >= 1024) return ' (' + (bytes / 1024).toFixed(1) + ' KB)';
+  return ' (' + bytes + ' B)';
+}
+
 async function loadFiles() {
   const el = document.getElementById('flist');
   el.textContent = '加载中...';
@@ -264,10 +539,12 @@ async function loadFiles() {
     const res = await fetch('/api/files');
     const files = await res.json();
     if (!files.length) { el.textContent = 'SD 卡为空（或未插卡）'; return; }
-    el.innerHTML = files.map(f =>
-      `<div class="row"><span style="word-break:break-all">${f}</span>` +
-      `<button class="del" onclick="delFile('${encodeURIComponent(f)}')">删除</button></div>`
-    ).join('');
+    el.innerHTML = files.map(item => {
+      const name = typeof item === 'string' ? item : item.name;
+      const sz = typeof item === 'object' ? fmtSize(item.size) : '';
+      return `<div class="row"><span style="word-break:break-all">${name}<small style="color:#888">${sz}</small></span>` +
+             `<button class="del" onclick="delFile('${encodeURIComponent(name)}')">删除</button></div>`;
+    }).join('');
   } catch (e) { el.textContent = '读取失败'; }
 }
 
@@ -329,7 +606,8 @@ bool SdNovelManager::InitSdCard() {
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
     // 彩屏占用的是 SPI3_HOST，SD 卡必须使用空闲的 SPI2_HOST
     host.slot = SPI2_HOST;
-    host.max_freq_khz = 4000;
+    // 面包板裸卡槽杜邦线场景用 2MHz，既可跑满 ~180KB/s（远超 MP3 码率），又大幅降低写入误码
+    host.max_freq_khz = 2000;
 
     static bool spi2_bus_inited = false;
     if (!spi2_bus_inited) {
@@ -378,49 +656,179 @@ static esp_err_t index_get_handler(httpd_req_t* req) {
     return ESP_OK;
 }
 
+static uint32_t UpdateCrc32(uint32_t crc, const uint8_t* data, size_t len) {
+    static const uint32_t kNibble[16] = {
+        0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
+        0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
+        0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
+        0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu
+    };
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        crc = (crc >> 4) ^ kNibble[crc & 0x0Fu];
+        crc = (crc >> 4) ^ kNibble[crc & 0x0Fu];
+    }
+    return crc;
+}
+
 static esp_err_t upload_post_handler(httpd_req_t* req) {
     if (!SdNovelManager::GetInstance().InitSdCard()) {
-        httpd_resp_send_500(req);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "SD card not mounted");
         return ESP_FAIL;
     }
 
-    char query[384] = {0};
+    char query[448] = {0};
     char raw_name[320] = "novel.txt";
+    char expected_crc_hex[24] = {0};
+    bool has_expected_crc = false;
+    uint32_t expected_crc = 0;
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
         httpd_query_key_value(query, "name", raw_name, sizeof(raw_name));
+        if (httpd_query_key_value(query, "crc", expected_crc_hex, sizeof(expected_crc_hex)) == ESP_OK &&
+            std::strlen(expected_crc_hex) == 8) {
+            expected_crc = static_cast<uint32_t>(std::strtoul(expected_crc_hex, nullptr, 16));
+            has_expected_crc = true;
+        }
     }
 
     std::string decoded_name = UrlDecode(raw_name);
     if (decoded_name.empty()) decoded_name = "novel.txt";
     std::string filepath = std::string(MOUNT_POINT) + "/" + decoded_name;
 
+    // 上传大文件期间切高性能 Wi-Fi，避免 MAX_MODEM 休眠导致 TCP 阻塞和 MQTT 断线
+    auto& board = Board::GetInstance();
+    board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+    auto restore_power = [&board]() {
+        if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle &&
+            !MusicPlayer::GetInstance().IsPlaying()) {
+            board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        }
+    };
+
+    // 先删除旧文件，避免 FATFS 原地截断覆盖残留脏簇
+    remove(filepath.c_str());
+
     FILE* fp = fopen(filepath.c_str(), "wb");
     if (!fp) {
         ESP_LOGE(TAG, "Failed to open file for writing: %s", filepath.c_str());
-        httpd_resp_send_500(req);
+        restore_power();
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Open SD file failed");
         return ESP_FAIL;
     }
 
-    std::vector<char> buf(4096);
+    // 使用 16KB 块对齐簇大小写入，减少 FAT 表频繁刷写
+    std::vector<uint8_t> chunk(16384);
+    size_t chunk_used = 0;
     int remaining = req->content_len;
+    size_t total_received = 0;
+    uint32_t recv_crc = 0xFFFFFFFFu;
+    int timeout_streak = 0;
+
+    auto flush_chunk = [&]() -> bool {
+        if (chunk_used == 0) return true;
+        size_t written = fwrite(chunk.data(), 1, chunk_used, fp);
+        if (written != chunk_used) {
+            ESP_LOGE(TAG, "SD fwrite short write: %u / %u", (unsigned)written, (unsigned)chunk_used);
+            return false;
+        }
+        chunk_used = 0;
+        vTaskDelay(1);
+        return true;
+    };
+
     while (remaining > 0) {
-        int recv_len = httpd_req_recv(req, buf.data(), std::min(remaining, (int)buf.size()));
+        size_t to_recv = std::min<size_t>(static_cast<size_t>(remaining), chunk.size() - chunk_used);
+        int recv_len = httpd_req_recv(req, reinterpret_cast<char*>(chunk.data() + chunk_used), to_recv);
         if (recv_len <= 0) {
-            if (recv_len == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            if (recv_len == HTTPD_SOCK_ERR_TIMEOUT && ++timeout_streak <= 15) {
+                continue;
+            }
             fclose(fp);
-            httpd_resp_send_500(req);
+            remove(filepath.c_str());
+            restore_power();
+            ESP_LOGE(TAG, "Upload recv failed (ret=%d, remaining=%d)", recv_len, remaining);
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Network receive failed");
             return ESP_FAIL;
         }
-        fwrite(buf.data(), 1, recv_len, fp);
+        timeout_streak = 0;
+        recv_crc = UpdateCrc32(recv_crc, chunk.data() + chunk_used, static_cast<size_t>(recv_len));
+        chunk_used += static_cast<size_t>(recv_len);
+        total_received += static_cast<size_t>(recv_len);
         remaining -= recv_len;
+
+        if (chunk_used == chunk.size() && !flush_chunk()) {
+            fclose(fp);
+            remove(filepath.c_str());
+            restore_power();
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "SD write failed");
+            return ESP_FAIL;
+        }
     }
-    fclose(fp);
+
+    if (!flush_chunk() || fflush(fp) != 0 || ferror(fp) != 0) {
+        fclose(fp);
+        remove(filepath.c_str());
+        restore_power();
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "SD flush failed");
+        return ESP_FAIL;
+    }
+    if (fclose(fp) != 0) {
+        remove(filepath.c_str());
+        restore_power();
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "SD close failed");
+        return ESP_FAIL;
+    }
+    recv_crc ^= 0xFFFFFFFFu;
+
+    // 1. 核对浏览器发送流与 ESP32 接收流 CRC32
+    if (has_expected_crc && recv_crc != expected_crc) {
+        ESP_LOGE(TAG, "Upload stream CRC mismatch: browser=%08lx recv=%08lx",
+                 (unsigned long)expected_crc, (unsigned long)recv_crc);
+        remove(filepath.c_str());
+        restore_power();
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "TCP stream CRC mismatch");
+        return ESP_FAIL;
+    }
+
+    // 2. 从 SD 卡回读校验实际落盘字节（防止面包板 SPI2 写误码静默损坏 MP3）
+    FILE* vfp = fopen(filepath.c_str(), "rb");
+    if (!vfp) {
+        remove(filepath.c_str());
+        restore_power();
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "SD verify open failed");
+        return ESP_FAIL;
+    }
+    uint32_t sd_crc = 0xFFFFFFFFu;
+    size_t sd_bytes = 0;
+    int read_blocks = 0;
+    while (true) {
+        size_t n = fread(chunk.data(), 1, chunk.size(), vfp);
+        if (n == 0) break;
+        sd_crc = UpdateCrc32(sd_crc, chunk.data(), n);
+        sd_bytes += n;
+        if (++read_blocks % 2 == 0) vTaskDelay(1);
+    }
+    fclose(vfp);
+    sd_crc ^= 0xFFFFFFFFu;
+
+    if (sd_bytes != total_received || sd_crc != recv_crc) {
+        ESP_LOGE(TAG, "SD readback verify FAILED for %s! size=%u/%u crc=%08lx/%08lx",
+                 decoded_name.c_str(), (unsigned)sd_bytes, (unsigned)total_received,
+                 (unsigned long)sd_crc, (unsigned long)recv_crc);
+        remove(filepath.c_str());
+        restore_power();
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "SD SPI verify failed, check wiring");
+        return ESP_FAIL;
+    }
+
     // 重新上传同名小说时清除旧书签，避免偏移量错位
     std::string pos_path = filepath + ".pos";
     remove(pos_path.c_str());
     std::string chap_path = filepath + ".chap";
     remove(chap_path.c_str());
-    ESP_LOGI(TAG, "Uploaded file: %s", filepath.c_str());
+    restore_power();
+    ESP_LOGI(TAG, "Uploaded & verified: %s (%u bytes, CRC32=%08lx)",
+             filepath.c_str(), (unsigned)sd_bytes, (unsigned long)sd_crc);
     httpd_resp_sendstr(req, "OK");
     return ESP_OK;
 }
@@ -500,7 +908,13 @@ static esp_err_t files_get_handler(httpd_req_t* req) {
             while ((entry = readdir(dir)) != nullptr) {
                 std::string name = entry->d_name;
                 if (name == "." || name == "..") continue;
-                cJSON_AddItemToArray(arr, cJSON_CreateString(name.c_str()));
+                std::string full = std::string(MOUNT_POINT) + "/" + name;
+                struct stat st = {};
+                long fsize = (stat(full.c_str(), &st) == 0) ? static_cast<long>(st.st_size) : -1;
+                cJSON* obj = cJSON_CreateObject();
+                cJSON_AddStringToObject(obj, "name", name.c_str());
+                cJSON_AddNumberToObject(obj, "size", static_cast<double>(fsize));
+                cJSON_AddItemToArray(arr, obj);
             }
             closedir(dir);
         }
@@ -1202,6 +1616,7 @@ size_t CutOneScreenPage(const std::string& buf, size_t start_pos, size_t safe_le
     int total_units = 0;
     size_t limit_pos = safe_len;
     size_t best_punct_pos = 0;
+    size_t best_comma_pos = 0;
     size_t best_newline_pos = 0;
     bool prev_was_nl = false;
 
@@ -1249,7 +1664,7 @@ size_t CutOneScreenPage(const std::string& buf, size_t start_pos, size_t safe_le
         col += w;
         total_units += w;
 
-        // 记录 6~10 行范围内的自然句尾标点，避免半句话被切断
+        // 记录 6~10 行范围内的自然句尾标点（找不到句号时兜底按逗号/顿号断句，绝不把词劈成两半）
         if (lines >= kMinCutLines) {
             if (clen == 3) {
                 unsigned char b1 = static_cast<unsigned char>(buf[i + 1]);
@@ -1258,11 +1673,20 @@ size_t CutOneScreenPage(const std::string& buf, size_t start_pos, size_t safe_le
                     (c == 0xE3 && b1 == 0x80 && b2 == 0x82) ||  // 。
                     (c == 0xEF && b1 == 0xBC && (b2 == 0x81 || b2 == 0x9F || b2 == 0x9B)) ||  // ！ ？ ；
                     (c == 0xE2 && b1 == 0x80 && b2 == 0x9D);    // ”
+                bool is_soft_punct =
+                    (c == 0xEF && b1 == 0xBC && (b2 == 0x8C || b2 == 0x9A)) ||  // ， ：
+                    (c == 0xE3 && b1 == 0x80 && b2 == 0x81);                    // 、
                 if (is_end_punct) {
                     best_punct_pos = i + 3;
+                } else if (is_soft_punct) {
+                    best_comma_pos = i + 3;
                 }
-            } else if (clen == 1 && (c == '.' || c == '!' || c == '?' || c == ';')) {
-                best_punct_pos = i + 1;
+            } else if (clen == 1) {
+                if (c == '.' || c == '!' || c == '?' || c == ';') {
+                    best_punct_pos = i + 1;
+                } else if (c == ',' || c == ':') {
+                    best_comma_pos = i + 1;
+                }
             }
         }
         i += clen;
@@ -1274,6 +1698,8 @@ size_t CutOneScreenPage(const std::string& buf, size_t start_pos, size_t safe_le
             cut_pos = best_punct_pos;
         } else if (best_newline_pos > start_pos) {
             cut_pos = best_newline_pos;
+        } else if (best_comma_pos > start_pos) {
+            cut_pos = best_comma_pos;
         }
     }
     if (cut_pos <= start_pos) {
@@ -1567,8 +1993,11 @@ void SdNovelManager::CommitBatchBookmark() {
     }
 }
 
-void SdNovelManager::SetAutoRead(bool enable, const std::string& filename) {
+void SdNovelManager::SetAutoRead(bool enable, const std::string& filename, bool update_preference) {
     auto_reading_.store(enable);
+    if (update_preference) {
+        preferred_auto_mode_.store(enable);
+    }
     if (!enable) {
         pending_next_page_.store(false);
     }
@@ -1579,6 +2008,12 @@ void SdNovelManager::SetAutoRead(bool enable, const std::string& filename) {
             current_book_ = resolved;
             current_chapter_ = LoadChapterName(resolved);
         }
+    }
+}
+
+void SdNovelManager::ResumeAutoReadIfPreferred() {
+    if (preferred_auto_mode_.load()) {
+        auto_reading_.store(true);
     }
 }
 

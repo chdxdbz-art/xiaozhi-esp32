@@ -12,6 +12,7 @@
 #include "esp_mp3_dec.h"
 #include <cJSON.h>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -581,8 +582,59 @@ std::string OptimizeCoverUrl(std::string url) {
     return url;
 }
 
+bool FileExistsRegular(const std::string& path) {
+    struct stat st = {};
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
+void FindLocalMediaSidecars(const std::string& mp3_path, std::string& out_cover, std::string& out_lrc) {
+    out_cover.clear();
+    out_lrc.clear();
+    if (mp3_path.empty()) return;
+
+    std::string base = StripMp3Suffix(mp3_path);
+    const std::string cover_candidates[] = {
+        base + ".png", base + ".PNG", mp3_path + ".png"
+    };
+    for (const auto& c : cover_candidates) {
+        if (FileExistsRegular(c)) {
+            out_cover = c;
+            break;
+        }
+    }
+    const std::string lrc_candidates[] = {
+        base + ".lrc", base + ".LRC", mp3_path + ".lrc"
+    };
+    for (const auto& l : lrc_candidates) {
+        if (FileExistsRegular(l)) {
+            out_lrc = l;
+            break;
+        }
+    }
+}
+
 std::string FetchLrcText(const std::string& raw) {
     if (raw.empty()) return "";
+    if (raw.rfind("/sdcard/", 0) == 0) {
+        FILE* fp = fopen(raw.c_str(), "rb");
+        if (!fp) return "";
+        std::string out;
+        char buf[512];
+        while (out.size() < 32768) {
+            size_t r = fread(buf, 1, sizeof(buf), fp);
+            if (r == 0) break;
+            out.append(buf, r);
+        }
+        fclose(fp);
+        if (out.size() >= 3 &&
+            static_cast<unsigned char>(out[0]) == 0xEF &&
+            static_cast<unsigned char>(out[1]) == 0xBB &&
+            static_cast<unsigned char>(out[2]) == 0xBF) {
+            out.erase(0, 3);
+        }
+        ESP_LOGI(TAG, "Loaded local LRC: %s (%u bytes)", raw.c_str(), (unsigned)out.size());
+        return out;
+    }
     if (raw.rfind("http://", 0) != 0 && raw.rfind("https://", 0) != 0) {
         return raw;
     }
@@ -691,55 +743,113 @@ std::vector<LyricLine> ParseLrc(const std::string& lrc_text) {
 bool ShowSongCoverIfAvailable(const std::string& cover_url, uint32_t epoch) {
 #ifdef HAVE_LVGL
     if (cover_url.empty()) return false;
-    // 只拉取电脑端或公网 PNG，跳过固件无法解码的网易云/QQ JPG，避免卡顿和报错
-    if (!IsLocalLanUrl(cover_url) &&
-        cover_url.find(".png") == std::string::npos &&
-        cover_url.find(".PNG") == std::string::npos) {
-        return false;
-    }
-    auto network = Board::GetInstance().GetNetwork();
-    if (!network) return false;
+    constexpr size_t kMaxCoverBytes = 98304;  // 96KB PSRAM 上限
 
-    auto http = network->CreateHttp(3);
-    if (!http) return false;
-    http->SetTimeout(3000);
-    http->SetHeader("User-Agent", "Mozilla/5.0");
-    if (auto opened = http->Open("GET", cover_url); !opened) {
-        http->Close();
-        return false;
-    }
-    auto status = http->GetStatusCode();
-    if (!status || *status != 200) {
-        http->Close();
-        return false;
-    }
-
-    size_t content_length = http->GetBodyLength();
-    if (content_length == 0 || content_length > 65536) {
-        http->Close();
-        return false;
-    }
-
-    char* raw_buf = static_cast<char*>(heap_caps_malloc(content_length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!raw_buf) {
-        raw_buf = static_cast<char*>(heap_caps_malloc(content_length, MALLOC_CAP_8BIT));
-    }
-    if (!raw_buf) {
-        ESP_LOGW(TAG, "Cover alloc failed (%u bytes)", (unsigned)content_length);
-        http->Close();
-        return false;
-    }
-
+    char* raw_buf = nullptr;
     size_t total_read = 0;
-    while (total_read < content_length) {
-        auto ret = http->Read(raw_buf + total_read, content_length - total_read);
-        if (!ret || *ret <= 0) break;
-        total_read += static_cast<size_t>(*ret);
-    }
-    http->Close();
 
-    if (total_read == 0 || g_track_epoch.load() != epoch) {
-        heap_caps_free(raw_buf);
+    if (cover_url.rfind("/sdcard/", 0) == 0) {
+        FILE* fp = fopen(cover_url.c_str(), "rb");
+        if (!fp) return false;
+        fseek(fp, 0, SEEK_END);
+        long sz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        if (sz <= 8 || static_cast<size_t>(sz) > kMaxCoverBytes) {
+            ESP_LOGW(TAG, "Local cover skipped (size=%ld): %s", sz, cover_url.c_str());
+            fclose(fp);
+            return false;
+        }
+        size_t need = static_cast<size_t>(sz);
+        raw_buf = static_cast<char*>(heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!raw_buf) {
+            raw_buf = static_cast<char*>(heap_caps_malloc(need, MALLOC_CAP_8BIT));
+        }
+        if (!raw_buf) {
+            ESP_LOGW(TAG, "Local cover alloc failed (%u bytes)", (unsigned)need);
+            fclose(fp);
+            return false;
+        }
+        total_read = fread(raw_buf, 1, need, fp);
+        fclose(fp);
+        ESP_LOGI(TAG, "Loaded local cover: %s (%u bytes)", cover_url.c_str(), (unsigned)total_read);
+    } else {
+        // 只拉取电脑端或公网 PNG，跳过固件无法解码的网易云/QQ JPG，避免卡顿和报错
+        if (!IsLocalLanUrl(cover_url) &&
+            cover_url.find(".png") == std::string::npos &&
+            cover_url.find(".PNG") == std::string::npos) {
+            return false;
+        }
+        auto network = Board::GetInstance().GetNetwork();
+        if (!network) return false;
+
+        auto http = network->CreateHttp(3);
+        if (!http) return false;
+        http->SetTimeout(3000);
+        http->SetHeader("User-Agent", "Mozilla/5.0");
+        if (auto opened = http->Open("GET", cover_url); !opened) {
+            http->Close();
+            return false;
+        }
+        auto status = http->GetStatusCode();
+        if (!status || *status != 200) {
+            http->Close();
+            return false;
+        }
+
+        size_t content_length = http->GetBodyLength();
+        if (content_length > kMaxCoverBytes) {
+            ESP_LOGW(TAG, "HTTP cover too large (%u bytes)", (unsigned)content_length);
+            http->Close();
+            return false;
+        }
+
+        if (content_length > 0) {
+            raw_buf = static_cast<char*>(heap_caps_malloc(content_length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (!raw_buf) {
+                raw_buf = static_cast<char*>(heap_caps_malloc(content_length, MALLOC_CAP_8BIT));
+            }
+            if (!raw_buf) {
+                ESP_LOGW(TAG, "Cover alloc failed (%u bytes)", (unsigned)content_length);
+                http->Close();
+                return false;
+            }
+            while (total_read < content_length) {
+                auto ret = http->Read(raw_buf + total_read, content_length - total_read);
+                if (!ret || *ret <= 0) break;
+                total_read += static_cast<size_t>(*ret);
+            }
+        } else {
+            // 兼容 Transfer-Encoding: chunked（GetBodyLength() == 0）
+            std::vector<char> tmp;
+            tmp.reserve(32768);
+            char chunk[1024];
+            bool overflow = false;
+            while (true) {
+                auto ret = http->Read(chunk, sizeof(chunk));
+                if (!ret || *ret <= 0) break;
+                size_t got = static_cast<size_t>(*ret);
+                if (tmp.size() + got > kMaxCoverBytes) {
+                    overflow = true;
+                    break;
+                }
+                tmp.insert(tmp.end(), chunk, chunk + got);
+            }
+            if (!overflow && !tmp.empty()) {
+                raw_buf = static_cast<char*>(heap_caps_malloc(tmp.size(), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                if (!raw_buf) {
+                    raw_buf = static_cast<char*>(heap_caps_malloc(tmp.size(), MALLOC_CAP_8BIT));
+                }
+                if (raw_buf) {
+                    std::memcpy(raw_buf, tmp.data(), tmp.size());
+                    total_read = tmp.size();
+                }
+            }
+        }
+        http->Close();
+    }
+
+    if (!raw_buf || total_read == 0 || g_track_epoch.load() != epoch) {
+        if (raw_buf) heap_caps_free(raw_buf);
         return false;
     }
 
@@ -1720,15 +1830,19 @@ std::string MusicPlayer::PlayLocal(const std::string& filename, bool loop) {
     if (!test_fp) return "在 SD 卡里找不到文件：" + filename;
     fclose(test_fp);
 
+    Stop();
+
+    std::string local_cover;
+    std::string local_lrc;
+    FindLocalMediaSidecars(path, local_cover, local_lrc);
     {
         std::lock_guard<std::mutex> lock(g_meta_mtx);
-        g_current_cover_url.clear();
-        g_current_lrc_raw.clear();
+        g_current_cover_url = local_cover;
+        g_current_lrc_raw = local_lrc;
         g_current_lyrics.clear();
         g_current_has_cover.store(false);
     }
 
-    Stop();
     stop_requested_.store(false);
     paused_for_voice_.store(false);
     has_lyrics_.store(false);
@@ -1893,10 +2007,11 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
                     cache[slot].is_local = true;
                     cache[slot].url = "/sdcard/" + sd_file;
                     cache[slot].title = sd_file;
+                    FindLocalMediaSidecars(cache[slot].url, cache[slot].cover, cache[slot].lrc);
                     {
                         std::lock_guard<std::mutex> lock(g_meta_mtx);
-                        g_current_cover_url.clear();
-                        g_current_lrc_raw.clear();
+                        g_current_cover_url = cache[slot].cover;
+                        g_current_lrc_raw = cache[slot].lrc;
                     }
                     have_track = true;
                 } else {

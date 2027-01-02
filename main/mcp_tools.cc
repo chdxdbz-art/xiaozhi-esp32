@@ -1,3 +1,4 @@
+// Final release: music single-loop + novel resume auto-read
 #include "mcp_tools.h"
 
 #include <esp_heap_caps.h>
@@ -416,6 +417,7 @@ void McpServer::AddCommonTools() {
                 }
                 MusicPlayer::GetInstance().Stop();
                 StockAssistant::GetInstance().ClearCard();
+                mgr.ResumeAutoReadIfPreferred();
                 std::string text = mgr.ReadNextPage(book, true);
                 return "【请严格逐字朗读以下正文，不要添加任何开场白或点评】\n" + text;
             });

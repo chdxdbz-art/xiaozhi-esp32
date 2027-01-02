@@ -690,12 +690,39 @@ std::string CleanBookTitle(const std::string& filename) {
     return title;
 }
 
+std::string TruncateUtf8Chars(const std::string& s, size_t max_chars, bool& truncated) {
+    truncated = false;
+    size_t count = 0;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t clen = Utf8CharLen(static_cast<unsigned char>(s[i]));
+        if (i + clen > s.size()) break;
+        if (count >= max_chars) {
+            truncated = true;
+            break;
+        }
+        count++;
+        i += clen;
+    }
+    return s.substr(0, i);
+}
+
 std::string BuildFooterText(const std::string& filename, const std::string& chapter) {
     std::string title = CleanBookTitle(filename);
-    if (chapter.empty()) {
-        return "《" + title + "》";
+    // 含书名号《》在内最多显示 8 个字符：书名 <= 6 字完整显示，超过 6 字取前 5 字 + “…”
+    bool over_limit = false;
+    TruncateUtf8Chars(title, 6, over_limit);
+    std::string short_title;
+    if (over_limit) {
+        bool dummy = false;
+        short_title = "《" + TruncateUtf8Chars(title, 5, dummy) + "…》";
+    } else {
+        short_title = "《" + title + "》";
     }
-    return "《" + title + "》· " + chapter;
+    if (chapter.empty()) {
+        return short_title;
+    }
+    return short_title + "·" + chapter;
 }
 
 // 阿拉伯数字(1~9999)转简体中文数字（如 25 -> "二十五", 105 -> "一百零五", 12 -> "十二"）
@@ -1190,13 +1217,16 @@ std::string SdNovelManager::ReadNextPage(const std::string& filename, bool updat
         return "这本小说不是 UTF-8 编码，请通过小智网页重新上传一次，网页会自动帮您转码。";
     }
 
-    // 按 240x320 屏宽 224px (14 个 16px 全角汉字 = 28 半角单位)、最多 12 行精确计算断点
-    constexpr int kMaxColUnits = 28;
-    constexpr int kMaxVisualLines = 12;
-    constexpr int kMinCutLines = 7;
+    // 按 240x320 屏正文可用高度 (~260px) 与资源包中文字体实测行高，
+    // 按每行 12 个全角汉字 (24 半角单位)、最多 10 行且总宽上限 210 单位分页，确保底部绝不裁切
+    constexpr int kMaxColUnits = 24;
+    constexpr int kMaxVisualLines = 10;
+    constexpr int kMinCutLines = 6;
+    constexpr int kMaxTotalUnits = 210;
 
     int lines = 1;
     int col = 0;
+    int total_units = 0;
     size_t limit_pos = safe_len;
     size_t best_punct_pos = 0;
     size_t best_newline_pos = 0;
@@ -1231,6 +1261,10 @@ std::string SdNovelManager::ReadNextPage(const std::string& filename, bool updat
 
         prev_was_nl = false;
         int w = (clen >= 3) ? 2 : 1;
+        if (total_units + w > kMaxTotalUnits) {
+            limit_pos = i;
+            break;
+        }
         if (col + w > kMaxColUnits) {
             lines++;
             col = 0;
@@ -1240,8 +1274,9 @@ std::string SdNovelManager::ReadNextPage(const std::string& filename, bool updat
             }
         }
         col += w;
+        total_units += w;
 
-        // 记录 7~12 行范围内的自然句尾标点，避免半句话被切断
+        // 记录 6~10 行范围内的自然句尾标点，避免半句话被切断
         if (lines >= kMinCutLines) {
             if (clen == 3) {
                 unsigned char b1 = static_cast<unsigned char>(buf[i + 1]);

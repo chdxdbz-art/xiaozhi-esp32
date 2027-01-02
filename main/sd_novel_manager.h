@@ -30,8 +30,14 @@ public:
     bool JumpToChapter(const std::string& filename, const std::string& chapter_query,
                        std::string& out_matched_heading, std::string& out_error);
 
-    // 读取指定小说的下一页（按 240x320 彩屏整页行数与自然句号动态分页，并自动同步彩屏与书签）
+    // 读取指定小说的下一页（模式一单次连读最多 3 屏减少云端翻页卡顿，模式二单次读 1 屏）
     std::string ReadNextPage(const std::string& filename, bool update_display = true);
+
+    // 云端每播报一句时回调：在 3 屏连播批次内自动本地无缝翻屏，不中断语音
+    void OnSpokenSentence(const std::string& sentence);
+
+    // 本批次朗读自然结束时提交整批书签（确保不漏存最后一屏进度）
+    void CommitBatchBookmark();
 
     // 自动连播与阅读会话状态控制
     void SetAutoRead(bool enable, const std::string& filename = "");
@@ -51,6 +57,15 @@ private:
     SdNovelManager() = default;
     ~SdNovelManager() = default;
 
+    struct ScreenPage {
+        std::string body;
+        std::string compact_body;  // 去除空白与标点，用于模糊匹配当前朗读句子
+        std::string footer;
+        std::string chapter;
+        long end_offset = 0;
+        size_t cumulative_compact_bytes = 0;
+    };
+
     bool sd_mounted_ = false;
     std::atomic<bool> auto_reading_{false};
     std::atomic<bool> reading_session_{false};
@@ -58,6 +73,9 @@ private:
     mutable std::mutex state_mtx_;
     std::string current_book_;
     std::string current_chapter_;
+    std::vector<ScreenPage> batch_pages_;
+    size_t batch_page_idx_ = 0;
+    size_t batch_spoken_compact_bytes_ = 0;
     httpd_handle_t server_ = nullptr;
 
     long LoadBookmark(const std::string& filename);

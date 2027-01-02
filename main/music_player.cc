@@ -52,6 +52,192 @@ std::vector<LyricLine> g_current_lyrics;
 std::atomic<bool> g_current_has_cover{false};
 std::atomic<uint32_t> g_track_epoch{0};
 
+BaseType_t CreatePinnedOrNormalTask(TaskFunction_t fn, const char* name, uint32_t stack_bytes,
+                                    void* arg, UBaseType_t prio, TaskHandle_t* handle,
+                                    BaseType_t core_id) {
+#if CONFIG_SOC_CPU_CORES_NUM > 1
+    return xTaskCreatePinnedToCore(fn, name, stack_bytes, arg, prio, handle, core_id);
+#else
+    (void)core_id;
+    return xTaskCreate(fn, name, stack_bytes, arg, prio, handle);
+#endif
+}
+
+size_t Utf8CharLenMusic(unsigned char lead) {
+    if (lead < 0x80) return 1;
+    if ((lead & 0xE0) == 0xC0) return 2;
+    if ((lead & 0xF0) == 0xE0) return 3;
+    if ((lead & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+int CalcHalfWidthUnits(const std::string& s) {
+    int units = 0;
+    for (size_t i = 0; i < s.size(); ) {
+        size_t clen = Utf8CharLenMusic(static_cast<unsigned char>(s[i]));
+        if (i + clen > s.size()) break;
+        units += (clen >= 3) ? 2 : 1;
+        i += clen;
+    }
+    return units;
+}
+
+int EstimateWrappedLines(const std::string& s, int units_per_line) {
+    if (s.empty()) return 0;
+    int u = CalcHalfWidthUnits(s);
+    return std::max(1, (u + units_per_line - 1) / units_per_line);
+}
+
+std::string TruncateByUnits(const std::string& s, int max_units, bool strip_sep_before_dots) {
+    if (CalcHalfWidthUnits(s) <= max_units) return s;
+    int limit = std::max(2, max_units - 2);  // 为 "…" 留 2 单位宽度
+    int units = 0;
+    size_t cut = 0;
+    for (size_t i = 0; i < s.size(); ) {
+        size_t clen = Utf8CharLenMusic(static_cast<unsigned char>(s[i]));
+        if (i + clen > s.size()) break;
+        int w = (clen >= 3) ? 2 : 1;
+        if (units + w > limit) break;
+        units += w;
+        i += clen;
+        cut = i;
+    }
+    std::string out = s.substr(0, cut);
+    if (strip_sep_before_dots) {
+        while (!out.empty()) {
+            char b = out.back();
+            if (b == '/' || b == ',' || b == ' ' || b == '-' || b == '&') {
+                out.pop_back();
+            } else if (out.size() >= 3 &&
+                       static_cast<unsigned char>(out[out.size() - 3]) == 0xE3 &&
+                       static_cast<unsigned char>(out[out.size() - 2]) == 0x80 &&
+                       static_cast<unsigned char>(out[out.size() - 1]) == 0x81) {
+                // 中文顿号 "、"
+                out.resize(out.size() - 3);
+            } else {
+                break;
+            }
+        }
+    }
+    return out + "…";
+}
+
+std::string StripMp3Suffix(std::string s) {
+    if (s.size() > 4) {
+        std::string ext = s.substr(s.size() - 4);
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ext == ".mp3") {
+            s.resize(s.size() - 4);
+        }
+    }
+    return s;
+}
+
+void SplitSongAndArtist(const std::string& raw_title, std::string& out_song, std::string& out_artist) {
+    std::string clean = StripMp3Suffix(raw_title);
+    size_t sep = clean.find(" - ");
+    if (sep != std::string::npos) {
+        out_song = clean.substr(0, sep);
+        out_artist = clean.substr(sep + 3);
+    } else {
+        out_song = clean;
+        out_artist.clear();
+    }
+    while (!out_song.empty() && out_song.back() == ' ') out_song.pop_back();
+    while (!out_artist.empty() && out_artist.front() == ' ') out_artist.erase(out_artist.begin());
+    while (!out_artist.empty() && out_artist.back() == ' ') out_artist.pop_back();
+}
+
+// 组装音乐彩屏文本：
+// 1. 歌名完整显示（不截断）
+// 2. 歌手最多显示 2 行，超出部分静态截断加 "…"（防止十多个合唱歌手挤占封面/表情与歌词）
+// 3. 有歌词时固定显示 3 句（上一句 / ▶当前句 / 下一句），并按可视行预算保底不挤出屏幕
+std::string BuildMusicDisplayText(const std::string& raw_title,
+                                  const std::vector<LyricLine>& lyrics,
+                                  int cur_idx,
+                                  bool is_single_loop) {
+    std::string song;
+    std::string artist;
+    SplitSongAndArtist(raw_title, song, artist);
+
+    constexpr int kUnitsPerLine = 26;
+    constexpr int kMaxArtistUnits = 46;  // 最多约 2 行（~23 个汉字），超出省略
+
+    std::string header = "♪ " + song;
+    int header_lines = EstimateWrappedLines(header, kUnitsPerLine);
+
+    if (!artist.empty()) {
+        std::string short_artist = TruncateByUnits(artist, kMaxArtistUnits, true);
+        header += "\n" + short_artist;
+        header_lines += EstimateWrappedLines(short_artist, kUnitsPerLine);
+    }
+
+    if (lyrics.empty()) {
+        header += is_single_loop ? "\n（单曲循环 · 无歌词）" : "\n（无歌词）";
+        return header;
+    }
+
+    int n = static_cast<int>(lyrics.size());
+    int start_i = 0;
+    int end_i = std::min(n, 3);
+    if (n > 3) {
+        if (cur_idx <= 0) {
+            start_i = 0;
+            end_i = 3;
+        } else if (cur_idx >= n - 1) {
+            start_i = n - 3;
+            end_i = n;
+        } else {
+            start_i = cur_idx - 1;
+            end_i = cur_idx + 2;
+        }
+    }
+
+    std::vector<std::string> lrc_items;
+    std::vector<bool> is_cur;
+    lrc_items.reserve(3);
+    is_cur.reserve(3);
+    for (int k = start_i; k < end_i; ++k) {
+        bool active = (k == cur_idx);
+        lrc_items.push_back(active ? ("▶ " + lyrics[static_cast<size_t>(k)].text)
+                                   : lyrics[static_cast<size_t>(k)].text);
+        is_cur.push_back(active);
+    }
+
+    // 底部 178px 区域约可完整容纳 8 行文字；优先保留完整歌名与当前句歌词
+    int lrc_budget = std::max(3, 8 - header_lines);
+    auto total_lrc_lines = [&]() -> int {
+        int sum = 0;
+        for (const auto& s : lrc_items) sum += EstimateWrappedLines(s, kUnitsPerLine);
+        return sum;
+    };
+
+    if (total_lrc_lines() > lrc_budget) {
+        for (size_t i = 0; i < lrc_items.size(); ++i) {
+            if (!is_cur[i]) {
+                lrc_items[i] = TruncateByUnits(lrc_items[i], kUnitsPerLine - 2, false);
+            }
+        }
+    }
+    if (total_lrc_lines() > lrc_budget) {
+        int other_lines = static_cast<int>(lrc_items.size()) - 1;
+        int cur_max_lines = std::max(1, lrc_budget - other_lines);
+        int cur_max_units = cur_max_lines * kUnitsPerLine - 2;
+        for (size_t i = 0; i < lrc_items.size(); ++i) {
+            if (is_cur[i]) {
+                lrc_items[i] = TruncateByUnits(lrc_items[i], cur_max_units, false);
+            }
+        }
+    }
+
+    std::string out = header;
+    for (const auto& line : lrc_items) {
+        out += "\n" + line;
+    }
+    return out;
+}
+
 template <typename HttpT>
 std::string GetLocationHeader(HttpT* http) {
     if (!http) return "";
@@ -155,9 +341,10 @@ struct DownloadTaskArgs {
 
 void DownloadTaskEntry(void* arg) {
     auto* args = static_cast<DownloadTaskArgs*>(arg);
-    std::vector<uint8_t> tmp(8192);
 
     if (args->is_local) {
+        // 本地 SD 卡采用 32KB 大块低频突发读取，降低 SPI2/FATFS 频繁锁竞争导致的播放卡顿
+        std::vector<uint8_t> tmp(32768);
         FILE* fp = fopen(args->target.c_str(), "rb");
         if (fp) {
             while (!args->stop_flag->load()) {
@@ -165,7 +352,12 @@ void DownloadTaskEntry(void* arg) {
                     vTaskDelay(pdMS_TO_TICKS(50));
                     continue;
                 }
+                size_t avail = args->rb->Available();
                 size_t free_sp = args->rb->FreeSpace();
+                if (avail >= 384 * 1024 || (free_sp < tmp.size() && avail >= 65536)) {
+                    vTaskDelay(pdMS_TO_TICKS(30));
+                    continue;
+                }
                 if (free_sp < 2048) {
                     vTaskDelay(pdMS_TO_TICKS(10));
                     continue;
@@ -174,10 +366,12 @@ void DownloadTaskEntry(void* arg) {
                 size_t got = fread(tmp.data(), 1, to_read, fp);
                 if (got == 0) break;
                 args->rb->Write(tmp.data(), got);
+                vTaskDelay(1);
             }
             fclose(fp);
         }
     } else {
+        std::vector<uint8_t> tmp(8192);
         auto network = Board::GetInstance().GetNetwork();
         std::string current_url = args->target;
         uint64_t downloaded_bytes = 0;
@@ -921,7 +1115,6 @@ bool MusicPlayer::ResolveOnlineUrl(const std::string& song_name, const std::stri
         }
     };
 
-
     // 网易云播客 / 免费广播剧两步解析（type=1009 搜电台 -> dj/program/byradio 取 mainSong.id -> outer/url 302 校验）
     auto is_podcast_keyword = [&]() -> bool {
         std::string low_kw = ToLowerAscii(keyword);
@@ -1473,8 +1666,8 @@ std::string MusicPlayer::ManageFavorites(const std::string& action, const std::s
         stop_requested_.store(false);
         paused_for_voice_.store(false);
         playing_.store(true);
-        auto* params = new PlayTaskParams{false, true, "", "我的收藏夹"};
-        if (xTaskCreate(PlayTaskEntry, "music_play", 12288, params, 4, &task_handle_) != pdPASS) {
+        auto* params = new PlayTaskParams{false, true, false, "", "我的收藏夹"};
+        if (CreatePinnedOrNormalTask(PlayTaskEntry, "music_play", 12288, params, 6, &task_handle_, 1) != pdPASS) {
             delete params;
             playing_.store(false);
             return "启动收藏夹循环播放失败。";
@@ -1508,12 +1701,22 @@ std::string MusicPlayer::ListLocalSongs() {
     return list.empty() ? "SD 卡里还没有 MP3 歌曲，可通过局域网网页上传。" : ("SD 卡里的歌曲有：" + list);
 }
 
-std::string MusicPlayer::PlayLocal(const std::string& filename) {
+std::string MusicPlayer::PlayLocal(const std::string& filename, bool loop) {
     if (!SdNovelManager::GetInstance().InitSdCard()) {
         return "未检测到 SD 卡，无法播放本地歌曲。";
     }
-    std::string path = "/sdcard/" + filename;
+    std::string target_name = filename;
+    std::string path = "/sdcard/" + target_name;
     FILE* test_fp = fopen(path.c_str(), "rb");
+    if (!test_fp) {
+        // 兼容未带 .mp3 后缀或仅传歌名关键词
+        std::string matched = FindLocalSdSongFast(StripMp3Suffix(filename), "");
+        if (!matched.empty()) {
+            target_name = matched;
+            path = "/sdcard/" + target_name;
+            test_fp = fopen(path.c_str(), "rb");
+        }
+    }
     if (!test_fp) return "在 SD 卡里找不到文件：" + filename;
     fclose(test_fp);
 
@@ -1531,21 +1734,24 @@ std::string MusicPlayer::PlayLocal(const std::string& filename) {
     has_lyrics_.store(false);
     playing_.store(true);
 
-    auto* params = new PlayTaskParams{true, false, path, filename};
-    if (xTaskCreate(PlayTaskEntry, "music_play", 12288, params, 4, &task_handle_) != pdPASS) {
+    auto* params = new PlayTaskParams{true, false, loop, path, target_name};
+    if (CreatePinnedOrNormalTask(PlayTaskEntry, "music_play", 12288, params, 6, &task_handle_, 1) != pdPASS) {
         delete params;
         playing_.store(false);
         return "启动本地播放器失败（内存不足）。";
     }
-    return "好的，马上播放本地歌曲：" + filename;
+    std::string clean_name = StripMp3Suffix(target_name);
+    return loop ? ("好的，马上开始单曲循环本地歌曲：" + clean_name)
+                : ("好的，马上播放本地歌曲：" + clean_name);
 }
 
-std::string MusicPlayer::PlayOnline(const std::string& song_name, const std::string& artist, int index) {
+std::string MusicPlayer::PlayOnline(const std::string& song_name, const std::string& artist,
+                                    int index, bool loop) {
     if (index <= 1) {
         std::string sd_file = FindLocalSdSongFast(song_name, artist);
         if (!sd_file.empty()) {
-            ESP_LOGI(TAG, "Matched local SD song: %s", sd_file.c_str());
-            return PlayLocal(sd_file);
+            ESP_LOGI(TAG, "Matched local SD song: %s (loop=%d)", sd_file.c_str(), loop ? 1 : 0);
+            return PlayLocal(sd_file, loop);
         }
     }
 
@@ -1565,13 +1771,14 @@ std::string MusicPlayer::PlayOnline(const std::string& song_name, const std::str
     paused_for_voice_.store(false);
     playing_.store(true);
 
-    auto* params = new PlayTaskParams{false, false, mp3_url, title};
-    if (xTaskCreate(PlayTaskEntry, "music_play", 12288, params, 4, &task_handle_) != pdPASS) {
+    auto* params = new PlayTaskParams{false, false, loop, mp3_url, title};
+    if (CreatePinnedOrNormalTask(PlayTaskEntry, "music_play", 12288, params, 6, &task_handle_, 1) != pdPASS) {
         delete params;
         playing_.store(false);
         return "启动音乐播放任务失败。";
     }
-    return "好的，即将为您播放：" + title;
+    return loop ? ("好的，即将为您单曲循环：" + title)
+                : ("好的，即将为您播放：" + title);
 }
 
 void MusicPlayer::PlayTaskEntry(void* arg) {
@@ -1617,7 +1824,7 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
-    auto prepare_track_ui = [&](const std::string& title) {
+    auto prepare_track_ui = [&](const std::string& title, bool single_loop) {
         std::string cover_url;
         std::string lrc_raw;
         {
@@ -1636,7 +1843,7 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
         uint32_t epoch = g_track_epoch.fetch_add(1) + 1;
         bool has_cover = ShowSongCoverIfAvailable(cover_url, epoch);
         g_current_has_cover.store(has_cover);
-        std::string ui_msg = has_lrc ? ("♪ " + title) : ("♪ " + title + "\n（无歌词）");
+        std::string ui_msg = BuildMusicDisplayText(title, parsed, -1, single_loop);
         Application::GetInstance().Schedule([ui_msg, has_cover, epoch]() {
             if (g_track_epoch.load() != epoch) return;
             auto display = Board::GetInstance().GetDisplay();
@@ -1713,8 +1920,8 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
                     std::lock_guard<std::mutex> lock(meta_mtx_);
                     current_song_ = f;
                 }
-                prepare_track_ui(cache[slot].title);
-                bool played_ok = StreamAndDecode(cache[slot].is_local, cache[slot].url, cache[slot].title);
+                prepare_track_ui(cache[slot].title, false);
+                bool played_ok = StreamAndDecode(cache[slot].is_local, cache[slot].url, cache[slot].title, false);
                 if (played_ok) {
                     fail_streak = 0;
                     if (!stop_requested_.load()) vTaskDelay(pdMS_TO_TICKS(300));
@@ -1731,11 +1938,44 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
                 idx++;
             }
         }
+    } else if (params.is_single_loop && !is_alarm) {
+        std::string cur_target = params.target;
+        std::string cur_title = params.title;
+        prepare_track_ui(cur_title, true);
+
+        int fail_streak = 0;
+        while (!stop_requested_.load()) {
+            bool played_ok = StreamAndDecode(params.is_local, cur_target, cur_title, true);
+            if (stop_requested_.load()) break;
+            if (played_ok) {
+                fail_streak = 0;
+                ESP_LOGI(TAG, "Single-track loop restarting: %s", cur_title.c_str());
+                vTaskDelay(pdMS_TO_TICKS(250));
+            } else {
+                if (++fail_streak >= 3) break;
+                // 在线链接若长时间循环后过期，自动重新解析直链
+                if (!params.is_local) {
+                    FavoriteSong snap;
+                    {
+                        std::lock_guard<std::mutex> lock(meta_mtx_);
+                        snap = current_song_;
+                    }
+                    if (!snap.song.empty()) {
+                        std::string new_url, new_title;
+                        if (ResolveOnlineUrl(snap.song, snap.artist, snap.index, new_url, new_title)) {
+                            cur_target = new_url;
+                            if (!new_title.empty()) cur_title = new_title;
+                        }
+                    }
+                }
+                vTaskDelay(pdMS_TO_TICKS(1000));
+            }
+        }
     } else {
         if (!is_alarm) {
-            prepare_track_ui(params.title);
+            prepare_track_ui(params.title, false);
         }
-        StreamAndDecode(params.is_local, params.target, params.title);
+        StreamAndDecode(params.is_local, params.target, params.title, false);
     }
 
     has_lyrics_.store(false);
@@ -1761,7 +2001,8 @@ void MusicPlayer::RunPlayback(const PlayTaskParams& params) {
     }
 }
 
-bool MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, const std::string& title) {
+bool MusicPlayer::StreamAndDecode(bool is_local, const std::string& target,
+                                  const std::string& title, bool is_single_loop) {
     auto codec = Board::GetInstance().GetAudioCodec();
     if (!codec) return false;
 
@@ -1778,7 +2019,8 @@ bool MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
     std::atomic<bool> dl_pause{false};
     std::atomic<bool> dl_done{false};
     auto* dl_args = new DownloadTaskArgs{&rb, &dl_stop, &dl_pause, &dl_done, is_local, target};
-    if (xTaskCreate(DownloadTaskEntry, "music_dl", 8192, dl_args, 4, nullptr) != pdPASS) {
+    // 下载/SD 读取放到 Core 0 优先级 3，解码与 I2S 输出独享 Core 1 优先级 6，彻底消除中途卡顿
+    if (CreatePinnedOrNormalTask(DownloadTaskEntry, "music_dl", 8192, dl_args, 3, nullptr, 0) != pdPASS) {
         delete dl_args;
         esp_mp3_dec_close(dec_handle);
         rb.Free();
@@ -1849,14 +2091,7 @@ bool MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
             Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
             codec->EnableOutput(true);
             if (!AlarmManager::GetInstance().IsRinging()) {
-                std::string ui_msg;
-                if (lyrics.empty()) {
-                    ui_msg = "♪ " + title + "\n（无歌词）";
-                } else if (last_lrc_idx >= 0 && static_cast<size_t>(last_lrc_idx) < lyrics.size()) {
-                    ui_msg = "♪ " + title + "\n" + lyrics[last_lrc_idx].text;
-                } else {
-                    ui_msg = "♪ " + title;
-                }
+                std::string ui_msg = BuildMusicDisplayText(title, lyrics, last_lrc_idx, is_single_loop);
                 uint32_t cur_epoch = g_track_epoch.load();
                 bool has_cover_now = g_current_has_cover.load();
                 Application::GetInstance().Schedule([ui_msg, cur_epoch, has_cover_now]() {
@@ -1974,7 +2209,7 @@ bool MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
 
         if (animate_music_emoji && !Application::GetInstance().IsScreenOff()) {
             int64_t now_us = esp_timer_get_time();
-            if ((now_us - last_emo_switch_us) >= 8000000) {
+            if ((now_us - last_emo_switch_us) >= 12000000) {
                 last_emo_switch_us = now_us;
                 const char* emo = kMusicEmotions[cur_emo_idx % kMusicEmotionCount];
                 cur_emo_idx++;
@@ -2000,7 +2235,7 @@ bool MusicPlayer::StreamAndDecode(bool is_local, const std::string& target, cons
             }
             if (cur_idx >= 0 && cur_idx != last_lrc_idx) {
                 last_lrc_idx = cur_idx;
-                std::string ui_msg = "♪ " + title + "\n" + lyrics[static_cast<size_t>(cur_idx)].text;
+                std::string ui_msg = BuildMusicDisplayText(title, lyrics, cur_idx, is_single_loop);
                 uint32_t cur_epoch = g_track_epoch.load();
                 Application::GetInstance().Schedule([ui_msg, cur_epoch]() {
                     if (!MusicPlayer::GetInstance().IsPlaying() ||

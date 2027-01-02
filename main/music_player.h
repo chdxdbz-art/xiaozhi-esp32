@@ -22,9 +22,10 @@ public:
         return instance;
     }
 
-    std::string PlayOnline(const std::string& song_name, const std::string& artist = "", int index = 1);
+    std::string PlayOnline(const std::string& song_name, const std::string& artist = "",
+                           int index = 1, bool loop = false);
     std::string ManageFavorites(const std::string& action, const std::string& song_name = "");
-    std::string PlayLocal(const std::string& filename);
+    std::string PlayLocal(const std::string& filename, bool loop = false);
     std::string ListLocalSongs();
     void Stop();
     void PauseForVoice();
@@ -51,13 +52,15 @@ private:
     struct PlayTaskParams {
         bool is_local = false;
         bool is_fav_loop = false;
+        bool is_single_loop = false;
         std::string target;
         std::string title;
     };
 
     static void PlayTaskEntry(void* arg);
     void RunPlayback(const PlayTaskParams& params);
-    bool StreamAndDecode(bool is_local, const std::string& target, const std::string& title);
+    bool StreamAndDecode(bool is_local, const std::string& target, const std::string& title,
+                         bool is_single_loop = false);
 
     bool ResolveOnlineUrl(const std::string& song_name, const std::string& artist, int index,
                           std::string& out_url, std::string& out_title);

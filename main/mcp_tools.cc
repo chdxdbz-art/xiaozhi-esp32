@@ -430,15 +430,17 @@ void McpServer::AddCommonTools() {
 
     // === 自定义免会员在线音乐 + SD 卡本地放歌工具 ===
     AddTool("self.music.play_song",
-            "在线免会员搜索并播放真实网络歌曲。当用户想听歌、点歌或嫌当前版本不对想换下一个搜索结果时必须调用此工具。\n"
+            "搜索并播放音乐（优先匹配 SD 卡本地歌曲，否则在线免会员播放）。支持单曲循环。\n"
             "Args:\n"
             "  `song_name`: 歌曲名称。\n"
             "  `artist`: 歌手名称（尽量填，不知道就传空字符串）。\n"
-            "  `index`: 搜索结果序号（默认1；用户说换下一个版本/第2个时传2、3等）。",
+            "  `index`: 搜索结果序号（默认1；用户说换下一个版本/第2个时传2、3等）。\n"
+            "  `loop`: 是否单曲循环（用户说单曲循环、循环播放这首歌时传 true，否则默认 false）。",
             PropertyList({
                 Property("song_name", kPropertyTypeString),
                 Property("artist", kPropertyTypeString, ""),
-                Property("index", kPropertyTypeInteger, 1, 1, 10)
+                Property("index", kPropertyTypeInteger, 1, 1, 10),
+                Property("loop", kPropertyTypeBoolean, false)
             }),
             [](const PropertyList& properties) -> ReturnValue {
                 SdNovelManager::GetInstance().StopReading(true);
@@ -446,7 +448,8 @@ void McpServer::AddCommonTools() {
                 auto song = properties["song_name"].value<std::string>();
                 auto artist = properties["artist"].value<std::string>();
                 int index = properties["index"].value<int>();
-                return MusicPlayer::GetInstance().PlayOnline(song, artist, index);
+                bool loop = properties["loop"].value<bool>();
+                return MusicPlayer::GetInstance().PlayOnline(song, artist, index, loop);
             });
 
     AddTool("self.music.favorites",
@@ -477,14 +480,20 @@ void McpServer::AddCommonTools() {
          });
 
     AddTool("self.music.play_local",
-         "播放 SD 卡里的本地 MP3 歌曲。\n"
+         "播放 SD 卡里的本地 MP3 歌曲（支持单曲循环）。\n"
          "Args:\n"
-         "  `filename`: 完整文件名（带 .mp3 后缀，不确定先调用 self.music.list_local 查询）。",
-         PropertyList({Property("filename", kPropertyTypeString)}),
+         "  `filename`: 完整文件名（带 .mp3 后缀，不确定先调用 self.music.list_local 查询）。\n"
+         "  `loop`: 是否单曲循环（用户要求单曲循环时传 true，默认 false）。",
+         PropertyList({
+             Property("filename", kPropertyTypeString),
+             Property("loop", kPropertyTypeBoolean, false)
+         }),
          [](const PropertyList& properties) -> ReturnValue {
              SdNovelManager::GetInstance().StopReading(true);
              StockAssistant::GetInstance().ClearCard();
-             return MusicPlayer::GetInstance().PlayLocal(properties["filename"].value<std::string>());
+             return MusicPlayer::GetInstance().PlayLocal(
+                 properties["filename"].value<std::string>(),
+                 properties["loop"].value<bool>());
          });
 
     AddTool("self.music.stop",

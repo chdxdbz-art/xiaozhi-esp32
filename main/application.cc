@@ -925,13 +925,17 @@ void Application::InitializeProtocol() {
                                                tts_accepting_ = false;
                                            }
                                            if (GetDeviceState() == kDeviceStateSpeaking) {
+                                               bool auto_next = false;
                                                if (SdNovelManager::GetInstance().IsAutoReading() && !aborted_) {
+                                                   SdNovelManager::GetInstance().CommitBatchBookmark();
                                                    SdNovelManager::GetInstance().SetPendingNextPage(true);
+                                                   auto_next = true;
                                                }
                                                if (listening_mode_ == kListeningModeManualStop) {
                                                    SetDeviceState(kDeviceStateIdle);
                                                } else {
-                                                   g_defer_listen_tail = true;
+                                                   // 自动翻页不开麦，跳过多余的 220ms 防回声延时以加快衔接
+                                                   g_defer_listen_tail = !auto_next;
                                                    SetDeviceState(kDeviceStateListening);
                                                }
                                            }
@@ -948,6 +952,7 @@ void Application::InitializeProtocol() {
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
                     Schedule([display, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
+                        SdNovelManager::GetInstance().OnSpokenSentence(message);
                         display->AddTextGlyphs(glyphs, bpp);
                         display->SetChatMessage("assistant", message.c_str());
                     });

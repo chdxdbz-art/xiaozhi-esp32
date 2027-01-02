@@ -1158,67 +1158,40 @@ bool SdNovelManager::JumpToChapter(const std::string& filename, const std::strin
     return true;
 }
 
-std::string SdNovelManager::ReadNextPage(const std::string& filename, bool update_display) {
-    if (!sd_mounted_ && !InitSdCard()) return "未检测到 SD 卡。";
+namespace {
 
-    std::string resolved = ResolveFilename(filename);
-    std::string filepath = std::string(MOUNT_POINT) + "/" + resolved;
-    FILE* fp = fopen(filepath.c_str(), "rb");
-    if (!fp) return "找不到小说文件：" + filename;
-
-    long offset = LoadBookmark(resolved);
-    constexpr size_t kWindowBytes = 1024;
-    std::string buf(kWindowBytes, '\0');
-    size_t read_len = 0;
-    size_t start_pos = 0;
-
-    // 迭代跳过连续纯空行窗口，避免递归调用风险
-    while (true) {
-        fseek(fp, offset, SEEK_SET);
-        read_len = fread(buf.data(), 1, kWindowBytes, fp);
-        if (read_len == 0) {
-            fclose(fp);
-            StopReading(true);
-            return "这本小说已经全部读完了。";
+// 去掉标点、空格和换行，仅保留文字核心序列用于精确比对云端朗读到了哪一屏
+std::string CompactTextForMatch(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t clen = Utf8CharLen(c);
+        if (i + clen > s.size()) break;
+        if (clen == 1) {
+            if (std::isalnum(c)) {
+                out.push_back(static_cast<char>(std::tolower(c)));
+            }
+        } else if (clen == 3) {
+            // 仅保留汉字区间 U+4E00..U+9FFF
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            uint32_t cp = ((c & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+            if (cp >= 0x4E00 && cp <= 0x9FFF) {
+                out.append(s, i, 3);
+            }
         }
-        start_pos = 0;
-        if (offset == 0 && read_len >= 3 &&
-            static_cast<unsigned char>(buf[0]) == 0xEF &&
-            static_cast<unsigned char>(buf[1]) == 0xBB &&
-            static_cast<unsigned char>(buf[2]) == 0xBF) {
-            start_pos = 3;
-        }
-        while (start_pos < read_len && (buf[start_pos] == '\r' || buf[start_pos] == '\n')) {
-            start_pos++;
-        }
-        if (start_pos < read_len) {
-            break;
-        }
-        offset += static_cast<long>(read_len);
+        i += clen;
     }
-    fclose(fp);
+    return out;
+}
 
-    // 去掉窗口末尾可能被切断的不完整多字节 UTF-8 字符
-    size_t safe_len = read_len;
-    if (read_len == kWindowBytes) {
-        while (safe_len > start_pos &&
-               (static_cast<unsigned char>(buf[safe_len - 1]) & 0xC0) == 0x80) {
-            safe_len--;
-        }
-        if (safe_len > start_pos &&
-            (static_cast<unsigned char>(buf[safe_len - 1]) & 0x80) != 0) {
-            safe_len--;
-        }
-        if (safe_len <= start_pos) safe_len = read_len;
-    }
+// 从 buf[start_pos..safe_len) 按 240x320 单屏 10 行自然句号切出 1 屏，返回新偏移
+size_t CutOneScreenPage(const std::string& buf, size_t start_pos, size_t safe_len,
+                        std::string& out_page_text, std::string& out_detected_chapter) {
+    out_page_text.clear();
+    out_detected_chapter.clear();
 
-    if (!IsLikelyValidUtf8(buf.data() + start_pos, safe_len - start_pos)) {
-        StopReading(true);
-        return "这本小说不是 UTF-8 编码，请通过小智网页重新上传一次，网页会自动帮您转码。";
-    }
-
-    // 按 240x320 屏正文可用高度 (~260px) 与资源包中文字体实测行高，
-    // 按每行 12 个全角汉字 (24 半角单位)、最多 10 行且总宽上限 210 单位分页，确保底部绝不裁切
     constexpr int kMaxColUnits = 24;
     constexpr int kMaxVisualLines = 10;
     constexpr int kMinCutLines = 6;
@@ -1304,14 +1277,11 @@ std::string SdNovelManager::ReadNextPage(const std::string& filename, bool updat
         }
     }
     if (cut_pos <= start_pos) {
-        cut_pos = std::min(safe_len, start_pos + 360);
+        cut_pos = std::min(safe_len, start_pos + 320);
     }
 
-    // 整理屏幕展示文本（去掉 \r，合并多余连续空行）并同步扫描本页内是否出现新章节标题
-    std::string page_text;
-    page_text.reserve(cut_pos - start_pos);
+    out_page_text.reserve(cut_pos - start_pos);
     std::string cur_line;
-    std::string detected_chapter;
     bool last_nl = false;
 
     for (size_t p = start_pos; p < cut_pos; ++p) {
@@ -1319,52 +1289,177 @@ std::string SdNovelManager::ReadNextPage(const std::string& filename, bool updat
         if (ch == '\r') continue;
         if (ch == '\n') {
             if (!cur_line.empty() && IsChapterHeadingLine(cur_line)) {
-                detected_chapter = TrimWhitespace(cur_line);
+                out_detected_chapter = TrimWhitespace(cur_line);
             }
             cur_line.clear();
             if (!last_nl) {
-                page_text.push_back('\n');
+                out_page_text.push_back('\n');
                 last_nl = true;
             }
         } else {
             last_nl = false;
-            page_text.push_back(ch);
+            out_page_text.push_back(ch);
             if (cur_line.size() < 128) cur_line.push_back(ch);
         }
     }
     if (!cur_line.empty() && IsChapterHeadingLine(cur_line)) {
-        detected_chapter = TrimWhitespace(cur_line);
+        out_detected_chapter = TrimWhitespace(cur_line);
     }
-    while (!page_text.empty() && (page_text.back() == '\n' || page_text.back() == ' ')) {
-        page_text.pop_back();
+    while (!out_page_text.empty() && (out_page_text.back() == '\n' || out_page_text.back() == ' ')) {
+        out_page_text.pop_back();
+    }
+    return cut_pos;
+}
+
+}  // namespace
+
+std::string SdNovelManager::ReadNextPage(const std::string& filename, bool update_display) {
+    if (!sd_mounted_ && !InitSdCard()) return "未检测到 SD 卡。";
+
+    std::string resolved = ResolveFilename(filename);
+    std::string filepath = std::string(MOUNT_POINT) + "/" + resolved;
+    FILE* fp = fopen(filepath.c_str(), "rb");
+    if (!fp) return "找不到小说文件：" + filename;
+
+    // 模式一（自动连播）：单次读取最多 3 屏（约 300 汉字 / 55~65 秒连播），云端一口气朗读，
+    // 固件在本地根据语音句子自动无缝翻屏，大幅减少换页停顿卡顿。
+    // 模式二（单页手动）：单次读 1 屏，读完停下等你说话。
+    const int target_screens = auto_reading_.load() ? 3 : 1;
+    const size_t window_bytes = (target_screens > 1) ? 2048 : 1024;
+
+    long offset = LoadBookmark(resolved);
+    std::string buf(window_bytes, '\0');
+    size_t read_len = 0;
+    size_t start_pos = 0;
+
+    while (true) {
+        fseek(fp, offset, SEEK_SET);
+        read_len = fread(buf.data(), 1, window_bytes, fp);
+        if (read_len == 0) {
+            fclose(fp);
+            StopReading(true);
+            return "这本小说已经全部读完了。";
+        }
+        start_pos = 0;
+        if (offset == 0 && read_len >= 3 &&
+            static_cast<unsigned char>(buf[0]) == 0xEF &&
+            static_cast<unsigned char>(buf[1]) == 0xBB &&
+            static_cast<unsigned char>(buf[2]) == 0xBF) {
+            start_pos = 3;
+        }
+        while (start_pos < read_len && (buf[start_pos] == '\r' || buf[start_pos] == '\n')) {
+            start_pos++;
+        }
+        if (start_pos < read_len) {
+            break;
+        }
+        offset += static_cast<long>(read_len);
+    }
+    fclose(fp);
+
+    // 去掉窗口末尾可能被切断的不完整多字节 UTF-8 字符
+    size_t safe_len = read_len;
+    if (read_len == window_bytes) {
+        while (safe_len > start_pos &&
+               (static_cast<unsigned char>(buf[safe_len - 1]) & 0xC0) == 0x80) {
+            safe_len--;
+        }
+        if (safe_len > start_pos &&
+            (static_cast<unsigned char>(buf[safe_len - 1]) & 0x80) != 0) {
+            safe_len--;
+        }
+        if (safe_len <= start_pos) safe_len = read_len;
     }
 
-    // 更新当前书名与章节名（持久化到 .chap，下次断点续读也能立即显示章节）
-    std::string chapter_for_ui;
+    if (!IsLikelyValidUtf8(buf.data() + start_pos, safe_len - start_pos)) {
+        StopReading(true);
+        return "这本小说不是 UTF-8 编码，请通过小智网页重新上传一次，网页会自动帮您转码。";
+    }
+
+    std::string running_chapter;
     {
         std::lock_guard<std::mutex> lock(state_mtx_);
         if (current_book_ != resolved) {
             current_book_ = resolved;
             current_chapter_.clear();
         }
-        if (!detected_chapter.empty()) {
-            current_chapter_ = detected_chapter;
-        } else if (current_chapter_.empty()) {
+        if (current_chapter_.empty()) {
             current_chapter_ = LoadChapterName(resolved);
         }
-        chapter_for_ui = current_chapter_;
-    }
-    if (!detected_chapter.empty()) {
-        SaveChapterName(resolved, detected_chapter);
+        running_chapter = current_chapter_;
     }
 
-    SaveBookmark(resolved, offset + static_cast<long>(cut_pos));
+    std::vector<ScreenPage> pages;
+    pages.reserve(static_cast<size_t>(target_screens));
+    std::string combined_text;
+    size_t cursor = start_pos;
+    size_t cum_compact = 0;
+
+    for (int s = 0; s < target_screens; ++s) {
+        while (cursor < safe_len && (buf[cursor] == '\r' || buf[cursor] == '\n')) {
+            cursor++;
+        }
+        if (cursor >= safe_len) break;
+
+        // 防止在窗口末尾切出不完整的半屏（若未到文件末尾且剩余字节太少，留给下一批）
+        if (s > 0 && read_len == window_bytes && (safe_len - cursor) < 420) {
+            break;
+        }
+
+        std::string page_text;
+        std::string detected_chap;
+        size_t next_cursor = CutOneScreenPage(buf, cursor, safe_len, page_text, detected_chap);
+        if (page_text.empty()) {
+            cursor = next_cursor;
+            continue;
+        }
+
+        if (!detected_chap.empty()) {
+            running_chapter = detected_chap;
+        }
+
+        ScreenPage sp;
+        sp.body = page_text;
+        sp.compact_body = CompactTextForMatch(page_text);
+        sp.chapter = running_chapter;
+        sp.footer = BuildFooterText(resolved, running_chapter);
+        sp.end_offset = offset + static_cast<long>(next_cursor);
+        cum_compact += sp.compact_body.size();
+        sp.cumulative_compact_bytes = cum_compact;
+        pages.push_back(std::move(sp));
+
+        if (!combined_text.empty()) combined_text.push_back('\n');
+        combined_text += page_text;
+        cursor = next_cursor;
+    }
+
+    if (pages.empty()) {
+        StopReading(true);
+        return "这本小说已经全部读完了。";
+    }
+
+    const std::string first_footer = pages[0].footer;
+    const std::string first_body = pages[0].body;
+    const std::string first_chapter = pages[0].chapter;
+    const long first_end_offset = pages[0].end_offset;
+
+    {
+        std::lock_guard<std::mutex> lock(state_mtx_);
+        current_book_ = resolved;
+        current_chapter_ = first_chapter;
+        batch_pages_ = std::move(pages);
+        batch_page_idx_ = 0;
+        batch_spoken_compact_bytes_ = 0;
+    }
+
+    SaveBookmark(resolved, first_end_offset);
+    if (!first_chapter.empty()) {
+        SaveChapterName(resolved, first_chapter);
+    }
 
     if (update_display) {
         reading_session_.store(true);
-        std::string footer = BuildFooterText(resolved, chapter_for_ui);
-        std::string body_copy = page_text;
-        Application::GetInstance().Schedule([footer = std::move(footer), body = std::move(body_copy)]() {
+        Application::GetInstance().Schedule([footer = first_footer, body = first_body]() {
             auto display = Board::GetInstance().GetDisplay();
             if (display && SdNovelManager::GetInstance().IsReadingSession()) {
                 display->ShowNovelPage(footer, body);
@@ -1372,7 +1467,104 @@ std::string SdNovelManager::ReadNextPage(const std::string& filename, bool updat
         });
     }
 
-    return page_text;
+    return combined_text;
+}
+
+void SdNovelManager::OnSpokenSentence(const std::string& sentence) {
+    if (!reading_session_.load() || sentence.empty()) return;
+    if (sentence[0] == '%') return;
+
+    std::string compact_sent = CompactTextForMatch(sentence);
+    if (compact_sent.empty()) return;
+
+    std::string next_footer;
+    std::string next_body;
+    std::string book_to_save;
+    std::string chap_to_save;
+    long offset_to_save = -1;
+
+    {
+        std::lock_guard<std::mutex> lock(state_mtx_);
+        if (batch_pages_.size() <= 1 || batch_page_idx_ + 1 >= batch_pages_.size()) {
+            return;
+        }
+
+        size_t target_idx = batch_page_idx_;
+
+        // 1. 优先用句子开头的 2~4 个汉字（6~12 字节）精确匹配后续屏的正文
+        if (compact_sent.size() >= 6) {
+            size_t probe_len = std::min<size_t>(compact_sent.size(), 12);
+            size_t aligned = 0;
+            while (aligned < probe_len) {
+                size_t cl = Utf8CharLen(static_cast<unsigned char>(compact_sent[aligned]));
+                if (aligned + cl > probe_len) break;
+                aligned += cl;
+            }
+            if (aligned >= 6) {
+                std::string probe = compact_sent.substr(0, aligned);
+                for (size_t idx = batch_page_idx_ + 1; idx < batch_pages_.size(); ++idx) {
+                    if (batch_pages_[idx].compact_body.find(probe) != std::string::npos) {
+                        target_idx = idx;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. 兜底按累计已朗读字数自动翻屏（防止云端偶发改字漏匹配）
+        batch_spoken_compact_bytes_ += compact_sent.size();
+        if (target_idx == batch_page_idx_) {
+            size_t cur_thresh = batch_pages_[batch_page_idx_].cumulative_compact_bytes;
+            if (cur_thresh > 0 && batch_spoken_compact_bytes_ > cur_thresh + 6) {
+                target_idx = batch_page_idx_ + 1;
+            }
+        }
+
+        if (target_idx > batch_page_idx_ && target_idx < batch_pages_.size()) {
+            batch_page_idx_ = target_idx;
+            const auto& page = batch_pages_[batch_page_idx_];
+            next_footer = page.footer;
+            next_body = page.body;
+            current_chapter_ = page.chapter;
+            book_to_save = current_book_;
+            chap_to_save = page.chapter;
+            offset_to_save = page.end_offset;
+        }
+    }
+
+    if (offset_to_save >= 0 && !book_to_save.empty()) {
+        SaveBookmark(book_to_save, offset_to_save);
+        if (!chap_to_save.empty()) {
+            SaveChapterName(book_to_save, chap_to_save);
+        }
+        auto display = Board::GetInstance().GetDisplay();
+        if (display && reading_session_.load()) {
+            display->ShowNovelPage(next_footer, next_body);
+        }
+    }
+}
+
+void SdNovelManager::CommitBatchBookmark() {
+    std::string book_to_save;
+    std::string chap_to_save;
+    long offset_to_save = -1;
+    {
+        std::lock_guard<std::mutex> lock(state_mtx_);
+        if (!batch_pages_.empty() && !current_book_.empty()) {
+            const auto& last_page = batch_pages_.back();
+            book_to_save = current_book_;
+            chap_to_save = last_page.chapter;
+            offset_to_save = last_page.end_offset;
+            current_chapter_ = last_page.chapter;
+            batch_page_idx_ = batch_pages_.size() - 1;
+        }
+    }
+    if (offset_to_save >= 0 && !book_to_save.empty()) {
+        SaveBookmark(book_to_save, offset_to_save);
+        if (!chap_to_save.empty()) {
+            SaveChapterName(book_to_save, chap_to_save);
+        }
+    }
 }
 
 void SdNovelManager::SetAutoRead(bool enable, const std::string& filename) {
@@ -1394,6 +1586,12 @@ void SdNovelManager::StopReading(bool hide_ui) {
     auto_reading_.store(false);
     pending_next_page_.store(false);
     bool was_reading = reading_session_.exchange(false);
+    {
+        std::lock_guard<std::mutex> lock(state_mtx_);
+        batch_pages_.clear();
+        batch_page_idx_ = 0;
+        batch_spoken_compact_bytes_ = 0;
+    }
     if (hide_ui) {
         Application::GetInstance().Schedule([was_reading]() {
             auto display = Board::GetInstance().GetDisplay();

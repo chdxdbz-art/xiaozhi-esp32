@@ -1243,7 +1243,7 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
             lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
             const char* txt = chat_message_label_ ? lv_label_get_text(chat_message_label_) : "";
             int32_t emo_y = (!is_chat_active && is_music)
-                                ? (has_lyrics ? -66 : -32)
+                                ? (has_lyrics ? -80 : -42)
                                 : ((txt && txt[0] != '\0') ? -82 : 0);
             lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, emo_y);
         }
@@ -1279,8 +1279,8 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
         if (scale > 512) scale = 512;
         lv_image_set_scale(preview_image_, scale);
     } else {
-        uint32_t target_size = has_lyrics ? 116 : 160;
-        int32_t y_offset = has_lyrics ? -66 : -32;
+        uint32_t target_size = has_lyrics ? 104 : 152;
+        int32_t y_offset = has_lyrics ? -80 : -42;
 
         lv_obj_set_size(preview_image_, target_size, target_size);
         lv_image_set_inner_align(preview_image_, LV_IMAGE_ALIGN_CENTER);
@@ -1313,7 +1313,7 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
     lv_obj_remove_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
     SetEmojiBounce(emoji_box_, false);
     if (!is_portrait_card && bottom_bar_ != nullptr && !lv_obj_has_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN)) {
-        lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, has_lyrics ? -6 : -10);
+        lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, has_lyrics ? -4 : -8);
     }
     if (!is_music && !is_portrait_card) {
         ESP_ERROR_CHECK(esp_timer_start_once(preview_timer_, PREVIEW_IMAGE_DURATION_MS * 1000));
@@ -1389,7 +1389,7 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
             } else if (is_music_ui) {
                 bool has_lyrics = MusicPlayer::GetInstance().HasLyrics();
                 if (is_music_msg && preview_image_ != nullptr && preview_image_cached_ != nullptr) {
-                    lv_obj_align(preview_image_, LV_ALIGN_CENTER, 0, has_lyrics ? -66 : -32);
+                    lv_obj_align(preview_image_, LV_ALIGN_CENTER, 0, has_lyrics ? -80 : -42);
                     lv_obj_remove_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
                     if (gif_controller_) {
                         gif_controller_->Stop();
@@ -1400,20 +1400,22 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
                     SetEmojiBounce(emoji_box_, false);
                     has_preview = true;
                 }
-                // 预留空间给：完整歌名 + 最多 2 行歌手（静态省略）+ 最多 3 行歌词，绝不遮挡上方封面或表情
-                lv_obj_set_style_max_height(bottom_bar_, has_lyrics ? 148 : 88, 0);
+                // 预留空间给：完整歌名 + 最多 2 行歌手（静态省略）+ 3 句歌词；顶部对齐确保绝不裁切歌名
+                lv_obj_set_style_max_height(bottom_bar_, has_lyrics ? 178 : 112, 0);
                 lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_CENTER, 0);
                 lv_obj_set_style_text_line_space(chat_message_label_, 1, 0);
-                lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, has_lyrics ? -6 : -10);
+                lv_obj_align(chat_message_label_, LV_ALIGN_TOP_MID, 0, 0);
+                lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, has_lyrics ? -4 : -8);
                 if (emoji_box_ != nullptr && !has_preview) {
                     lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
-                    lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, has_lyrics ? -66 : -32);
+                    lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, has_lyrics ? -80 : -42);
                 }
                 SetEmojiBounce(emoji_box_, is_music_msg && !has_preview && !has_lyrics);
             } else {
                 lv_obj_set_style_text_line_space(chat_message_label_, 0, 0);
                 lv_obj_set_style_max_height(bottom_bar_, height_ / 2, 0);
                 lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_CENTER, 0);
+                lv_obj_align(chat_message_label_, LV_ALIGN_CENTER, 0, 0);
                 lv_obj_align(bottom_bar_, LV_ALIGN_CENTER, 0, 26);
                 SetEmojiBounce(emoji_box_, false);
                 if (emoji_box_ != nullptr && !has_preview) {

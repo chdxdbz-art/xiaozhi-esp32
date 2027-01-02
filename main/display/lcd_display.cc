@@ -424,10 +424,11 @@ void LcdDisplay::SetupNovelOverlay(lv_obj_t* screen) {
     auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
     auto text_font = lvgl_theme->text_font()->font();
 
+    constexpr int kFooterScale = 205;  // 205 / 256 ~= 0.80x
     const int top_offset = text_font->line_height + lvgl_theme->spacing(4) + 2;
     const int panel_h = std::max(80, height_ - top_offset);
-    const int footer_h = 24;
-    const int body_h = std::max(40, panel_h - footer_h - 8);
+    const int footer_h = std::max(22, (text_font->line_height * kFooterScale) / 256 + 6);
+    const int body_h = std::max(40, panel_h - footer_h - 6);
 
     novel_panel_ = lv_obj_create(screen);
     lv_obj_set_pos(novel_panel_, 0, top_offset);
@@ -440,13 +441,13 @@ void LcdDisplay::SetupNovelOverlay(lv_obj_t* screen) {
     lv_obj_set_scrollbar_mode(novel_panel_, LV_SCROLLBAR_MODE_OFF);
     lv_obj_remove_flag(novel_panel_, LV_OBJ_FLAG_SCROLLABLE);
 
-    // 整页正文区：保持当前 16px 正文字体大小，左对齐自动换行铺满屏幕
+    // 整页正文区：继承屏幕当前正文字体，左对齐自动换行铺满屏幕
     novel_body_label_ = lv_label_create(novel_panel_);
     lv_obj_set_size(novel_body_label_, width_ - 16, body_h);
-    lv_obj_align(novel_body_label_, LV_ALIGN_TOP_LEFT, 8, 4);
+    lv_obj_align(novel_body_label_, LV_ALIGN_TOP_LEFT, 8, 2);
     lv_label_set_long_mode(novel_body_label_, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(novel_body_label_, LV_TEXT_ALIGN_LEFT, 0);
-    lv_obj_set_style_text_line_space(novel_body_label_, 2, 0);
+    lv_obj_set_style_text_line_space(novel_body_label_, 1, 0);
     lv_obj_set_style_text_color(novel_body_label_, lvgl_theme->text_color(), 0);
     lv_label_set_text(novel_body_label_, "");
 
@@ -462,7 +463,6 @@ void LcdDisplay::SetupNovelOverlay(lv_obj_t* screen) {
 
     // 左下角书名 + 章节栏（比正文小一档：约 0.80 倍缩放，浅灰护眼色，超长自动省略号）
     novel_footer_label_ = lv_label_create(novel_panel_);
-    constexpr int kFooterScale = 205;  // 205 / 256 ~= 0.80x (~13px visual size)
     lv_obj_set_width(novel_footer_label_, ((width_ - 16) * 256) / kFooterScale);
     lv_obj_set_height(novel_footer_label_, text_font->line_height + 2);
     lv_label_set_long_mode(novel_footer_label_, LV_LABEL_LONG_DOT);
@@ -1243,7 +1243,7 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
             lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
             const char* txt = chat_message_label_ ? lv_label_get_text(chat_message_label_) : "";
             int32_t emo_y = (!is_chat_active && is_music)
-                                ? (has_lyrics ? -42 : -22)
+                                ? (has_lyrics ? -66 : -32)
                                 : ((txt && txt[0] != '\0') ? -82 : 0);
             lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, emo_y);
         }
@@ -1279,8 +1279,8 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
         if (scale > 512) scale = 512;
         lv_image_set_scale(preview_image_, scale);
     } else {
-        uint32_t target_size = has_lyrics ? 136 : 172;
-        int32_t y_offset = has_lyrics ? -50 : -22;
+        uint32_t target_size = has_lyrics ? 116 : 160;
+        int32_t y_offset = has_lyrics ? -66 : -32;
 
         lv_obj_set_size(preview_image_, target_size, target_size);
         lv_image_set_inner_align(preview_image_, LV_IMAGE_ALIGN_CENTER);
@@ -1313,7 +1313,7 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
     lv_obj_remove_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
     SetEmojiBounce(emoji_box_, false);
     if (!is_portrait_card && bottom_bar_ != nullptr && !lv_obj_has_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN)) {
-        lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, has_lyrics ? -10 : -12);
+        lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, has_lyrics ? -6 : -10);
     }
     if (!is_music && !is_portrait_card) {
         ESP_ERROR_CHECK(esp_timer_start_once(preview_timer_, PREVIEW_IMAGE_DURATION_MS * 1000));
@@ -1389,7 +1389,7 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
             } else if (is_music_ui) {
                 bool has_lyrics = MusicPlayer::GetInstance().HasLyrics();
                 if (is_music_msg && preview_image_ != nullptr && preview_image_cached_ != nullptr) {
-                    lv_obj_align(preview_image_, LV_ALIGN_CENTER, 0, has_lyrics ? -50 : -22);
+                    lv_obj_align(preview_image_, LV_ALIGN_CENTER, 0, has_lyrics ? -66 : -32);
                     lv_obj_remove_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
                     if (gif_controller_) {
                         gif_controller_->Stop();
@@ -1400,15 +1400,18 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
                     SetEmojiBounce(emoji_box_, false);
                     has_preview = true;
                 }
-                lv_obj_set_style_max_height(bottom_bar_, has_lyrics ? 96 : 64, 0);
+                // 预留空间给：完整歌名 + 最多 2 行歌手（静态省略）+ 最多 3 行歌词，绝不遮挡上方封面或表情
+                lv_obj_set_style_max_height(bottom_bar_, has_lyrics ? 148 : 88, 0);
                 lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_CENTER, 0);
-                lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, has_lyrics ? -10 : -12);
+                lv_obj_set_style_text_line_space(chat_message_label_, 1, 0);
+                lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, has_lyrics ? -6 : -10);
                 if (emoji_box_ != nullptr && !has_preview) {
                     lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
-                    lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, has_lyrics ? -42 : -22);
+                    lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, has_lyrics ? -66 : -32);
                 }
                 SetEmojiBounce(emoji_box_, is_music_msg && !has_preview && !has_lyrics);
             } else {
+                lv_obj_set_style_text_line_space(chat_message_label_, 0, 0);
                 lv_obj_set_style_max_height(bottom_bar_, height_ / 2, 0);
                 lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_CENTER, 0);
                 lv_obj_align(bottom_bar_, LV_ALIGN_CENTER, 0, 26);
@@ -1643,16 +1646,30 @@ void LcdDisplay::SetTheme(Theme* theme) {
     lv_obj_set_style_text_color(emoji_label_, lvgl_theme->text_color(), 0);
 
     if (novel_panel_ != nullptr) {
+        constexpr int kFooterScale = 205;
+        const int top_offset = text_font->line_height + lvgl_theme->spacing(4) + 2;
+        const int panel_h = std::max(80, height_ - top_offset);
+        const int footer_h = std::max(22, (text_font->line_height * kFooterScale) / 256 + 6);
+        const int body_h = std::max(40, panel_h - footer_h - 6);
+
+        lv_obj_set_pos(novel_panel_, 0, top_offset);
+        lv_obj_set_size(novel_panel_, width_, panel_h);
         lv_obj_set_style_bg_color(novel_panel_, lvgl_theme->background_color(), 0);
-    }
-    if (novel_body_label_ != nullptr) {
-        lv_obj_set_style_text_color(novel_body_label_, lvgl_theme->text_color(), 0);
-    }
-    if (novel_footer_label_ != nullptr) {
-        lv_obj_set_style_text_color(novel_footer_label_, NovelFooterColor(lvgl_theme), 0);
-    }
-    if (novel_divider_ != nullptr) {
-        lv_obj_set_style_bg_color(novel_divider_, NovelDividerColor(lvgl_theme), 0);
+
+        if (novel_body_label_ != nullptr) {
+            lv_obj_set_size(novel_body_label_, width_ - 16, body_h);
+            lv_obj_align(novel_body_label_, LV_ALIGN_TOP_LEFT, 8, 2);
+            lv_obj_set_style_text_color(novel_body_label_, lvgl_theme->text_color(), 0);
+        }
+        if (novel_divider_ != nullptr) {
+            lv_obj_align(novel_divider_, LV_ALIGN_BOTTOM_MID, 0, -footer_h);
+            lv_obj_set_style_bg_color(novel_divider_, NovelDividerColor(lvgl_theme), 0);
+        }
+        if (novel_footer_label_ != nullptr) {
+            lv_obj_set_height(novel_footer_label_, text_font->line_height + 2);
+            lv_obj_align(novel_footer_label_, LV_ALIGN_BOTTOM_LEFT, 8, -3);
+            lv_obj_set_style_text_color(novel_footer_label_, NovelFooterColor(lvgl_theme), 0);
+        }
     }
 
 #if CONFIG_USE_WECHAT_MESSAGE_STYLE
